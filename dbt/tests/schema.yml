@@ -1,0 +1,496 @@
+# ============================================================
+# schema.yml — dbt Data Quality Tests
+# ============================================================
+# This file defines:
+#   1. Source declarations (connection to upstream systems)
+#   2. Model documentation (descriptions for dbt docs catalog)
+#   3. Data quality tests for all staging models
+#
+# Test philosophy for DX NetOps:
+#   - Every primary key must be unique and not_null
+#   - Every foreign key must have a referential integrity test
+#   - Severity codes and status fields must use accepted_values
+#   - Numeric metrics must be within valid ranges (dbt_expectations)
+#   - IP address columns must match IPv4 regex pattern
+#
+# Run tests: dbt test
+# Run tests for one model: dbt test --select stg_netops_events
+# ============================================================
+
+version: 2
+
+# ============================================================
+# SOURCE DECLARATIONS
+# ============================================================
+# Sources define the raw upstream tables that dbt reads from.
+# These feed into the staging models.
+# ============================================================
+
+sources:
+
+  # MySQL SRMDB — Event management, alarms, device configuration
+  - name: mysql_srmdb
+    description: >
+      MySQL SRMDB is the core event management database for DX NetOps.
+      It stores all network alarms, events, device configurations, and
+      operator acknowledgments. Populated by SpectroSERVER (network topology
+      model), CA Performance Management (SNMP pollers), and trap receivers.
+    database: srmdb
+    schema: srmdb
+    loader: srmdb_native
+    loaded_at_field: event_update_time
+    freshness:
+      warn_after: {count: 30, period: minute}
+      error_after: {count: 60, period: minute}
+
+    tables:
+      - name: nm_event_actions
+        description: Primary event/alarm table. One row per event occurrence.
+        columns:
+          - name: event_id
+            description: Unique event identifier (auto-increment)
+          - name: device_id
+            description: FK to nm_devices.device_id
+          - name: severity
+            description: Integer severity 0-5 (0=Clear, 5=Fatal)
+          - name: event_create_time
+            description: UNIX epoch of event creation
+
+  # Vertica NetOps Analytics — Flow data, device metrics
+  - name: vertica_netops
+    description: >
+      Vertica columnar analytics database for DX NetOps high-volume data.
+      Stores NetFlow/IPFIX records (ingested via Kafka), SNMP performance
+      metrics, and pre-computed rollups. MPP architecture enables sub-second
+      aggregation queries on billions of flow records.
+    database: netops_analytics
+    schema: netops_analytics
+    loader: kafka_vertica_scheduler
+    loaded_at_field: record_inserted_at
+    freshness:
+      warn_after: {count: 15, period: minute}
+      error_after: {count: 30, period: minute}
+
+    tables:
+      - name: dc_netflow_records
+        description: Raw NetFlow v5/v9 and IPFIX records from network devices
+        columns:
+          - name: flow_id
+            description: Unique flow record ID
+          - name: flow_start_time
+            description: Flow start timestamp (Vertica TIMESTAMP)
+          - name: byte_count
+            description: Raw bytes in this flow (pre-sampling adjustment)
+
+      - name: dc_device_metrics
+        description: SNMP poll results for device performance metrics
+        columns:
+          - name: metric_record_id
+            description: Unique metric record ID
+          - name: poll_time
+            description: Timestamp of SNMP poll
+
+# ============================================================
+# MODEL TESTS
+# ============================================================
+
+models:
+
+  # ----------------------------------------------------------
+  # stg_netops_events
+  # ----------------------------------------------------------
+  - name: stg_netops_events
+    description: >
+      Cleaned and standardized DX NetOps events from MySQL SRMDB
+      nm_event_actions table. Applies lookback window filter, renames
+      legacy columns, converts UNIX timestamps, and computes derived
+      severity labels and ITIL priorities.
+    config:
+      tags:
+        - staging
+        - mysql
+        - srmdb
+
+    columns:
+
+      - name: event_id
+        description: Unique event identifier (primary key from SRMDB)
+        tests:
+          - not_null:
+              severity: error
+          - unique:
+              severity: error
+              config:
+                where: "event_date >= CURRENT_DATE - INTERVAL 7 DAY"
+
+      - name: device_id
+        description: ID of the network device that generated this event
+        tests:
+          - not_null:
+              severity: error
+          - dbt_utils.accepted_range:
+              min_value: 1
+              inclusive: true
+              severity: warn
+
+      - name: event_type_id
+        description: Numeric event type code
+        tests:
+          - not_null:
+              severity: error
+
+      - name: severity_code
+        description: Integer severity 0=Clear through 5=Fatal
+        tests:
+          - not_null:
+              severity: error
+          - accepted_values:
+              values: [0, 1, 2, 3, 4, 5]
+              severity: error
+
+      - name: severity_label
+        description: Human-readable severity label
+        tests:
+          - not_null:
+              severity: error
+          - accepted_values:
+              values: ['Clear', 'Normal', 'Minor', 'Major', 'Critical', 'Fatal', 'Unknown']
+              severity: warn
+
+      - name: itil_priority
+        description: ITIL-aligned priority (P1–P5) based on severity
+        tests:
+          - not_null:
+              severity: error
+          - accepted_values:
+              values: ['P1', 'P2', 'P3', 'P4', 'P5']
+              severity: error
+
+      - name: event_created_at
+        description: Timestamp when event was created (converted from UNIX epoch)
+        tests:
+          - not_null:
+              severity: error
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: "'2020-01-01 00:00:00'"
+              max_value: "CURRENT_TIMESTAMP"
+              severity: warn
+
+      - name: is_active
+        description: Boolean flag indicating event is not yet cleared
+        tests:
+          - not_null:
+              severity: error
+          - accepted_values:
+              values: [true, false, 0, 1]
+              severity: error
+
+      - name: duration_minutes
+        description: Event duration in minutes (NULL if still active)
+        tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 525600  # Max 1 year in minutes
+              severity: warn
+              row_condition: "duration_minutes IS NOT NULL"
+
+      - name: device_ip_address
+        description: Normalized IPv4 address of the device
+        tests:
+          - dbt_expectations.expect_column_values_to_match_regex:
+              regex: '^(\d{1,3}\.){3}\d{1,3}$'
+              severity: warn
+              row_condition: "device_ip_address IS NOT NULL"
+
+      - name: source_component
+        description: DX NetOps component that generated the event
+        tests:
+          - accepted_values:
+              values: ['SPECTRUM', 'CA_PM', 'FLOW_ANALYZER', 'SNMP_TRAP', 'SYSLOG', 'NETCOOL', 'CUSTOM']
+              severity: warn
+
+      - name: event_date
+        description: Date partition column
+        tests:
+          - not_null:
+              severity: error
+
+      - name: _source_system
+        description: Source system metadata tag
+        tests:
+          - not_null:
+              severity: warn
+          - accepted_values:
+              values: ['mysql_srmdb']
+              severity: error
+
+  # ----------------------------------------------------------
+  # stg_network_flows
+  # ----------------------------------------------------------
+  - name: stg_network_flows
+    description: >
+      Parsed and normalized NetFlow/IPFIX records from Vertica
+      dc_netflow_records. IP addresses are normalized from
+      IPv4-mapped IPv6, protocol numbers resolved to names,
+      traffic direction classified, and sampling-rate adjusted
+      byte/packet counts computed.
+    config:
+      tags:
+        - staging
+        - vertica
+        - netflow
+
+    columns:
+
+      - name: flow_id
+        description: Unique flow record identifier
+        tests:
+          - not_null:
+              severity: error
+          - unique:
+              severity: error
+              config:
+                where: "flow_date >= CURRENT_DATE - INTERVAL '7 days'"
+
+      - name: src_ip_address
+        description: Normalized source IPv4 address
+        tests:
+          - not_null:
+              severity: warn
+          - dbt_expectations.expect_column_values_to_match_regex:
+              regex: '^(\d{1,3}\.){3}\d{1,3}$'
+              severity: warn
+              row_condition: "src_ip_address IS NOT NULL"
+
+      - name: dst_ip_address
+        description: Normalized destination IPv4 address
+        tests:
+          - not_null:
+              severity: warn
+          - dbt_expectations.expect_column_values_to_match_regex:
+              regex: '^(\d{1,3}\.){3}\d{1,3}$'
+              severity: warn
+              row_condition: "dst_ip_address IS NOT NULL"
+
+      - name: ip_protocol
+        description: IANA IP protocol number
+        tests:
+          - not_null:
+              severity: error
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 255
+              inclusive: true
+              severity: error
+
+      - name: protocol_name
+        description: Resolved protocol name from IANA number
+        tests:
+          - not_null:
+              severity: warn
+
+      - name: byte_count
+        description: Raw bytes in this flow record (pre-sampling)
+        tests:
+          - not_null:
+              severity: error
+          - dbt_utils.accepted_range:
+              min_value: 1
+              severity: error
+
+      - name: packet_count
+        description: Raw packet count in this flow record
+        tests:
+          - not_null:
+              severity: error
+          - dbt_utils.accepted_range:
+              min_value: 1
+              severity: error
+
+      - name: actual_bytes
+        description: Sampling-rate adjusted byte count
+        tests:
+          - not_null:
+              severity: warn
+          - dbt_utils.accepted_range:
+              min_value: 1
+              severity: warn
+
+      - name: traffic_direction
+        description: Traffic classification (inbound/outbound/internal)
+        tests:
+          - not_null:
+              severity: warn
+          - accepted_values:
+              values: ['inbound', 'outbound', 'internal']
+              severity: error
+
+      - name: flow_start_time
+        description: Flow start timestamp
+        tests:
+          - not_null:
+              severity: error
+
+      - name: flow_end_time
+        description: Flow end timestamp
+        tests:
+          - not_null:
+              severity: error
+
+      - name: flow_duration_seconds
+        description: Calculated flow duration in seconds
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 86400  # Max 24 hours; flows > 24h are router artifacts
+              inclusive: true
+              severity: warn
+              row_condition: "flow_duration_seconds IS NOT NULL"
+
+      - name: sampling_rate
+        description: Sampling rate applied by the flow exporter
+        tests:
+          - not_null:
+              severity: warn
+          - dbt_utils.accepted_range:
+              min_value: 1
+              inclusive: true
+              severity: warn
+
+      - name: _source_system
+        description: Source system metadata
+        tests:
+          - accepted_values:
+              values: ['vertica_netops']
+              severity: error
+
+  # ----------------------------------------------------------
+  # stg_device_metrics
+  # ----------------------------------------------------------
+  - name: stg_device_metrics
+    description: >
+      Standardized device performance metrics from Vertica
+      dc_device_metrics. Includes CPU, memory, interface traffic,
+      errors, discards, and availability metrics collected via
+      SNMP polling (default 5-minute intervals).
+    config:
+      tags:
+        - staging
+        - vertica
+        - metrics
+
+    columns:
+
+      - name: metric_record_id
+        description: Unique metric record identifier
+        tests:
+          - not_null:
+              severity: error
+          - unique:
+              severity: error
+              config:
+                where: "metric_date >= CURRENT_DATE - INTERVAL '7 days'"
+
+      - name: device_id
+        description: Device identifier (FK to device dimension)
+        tests:
+          - not_null:
+              severity: error
+          - dbt_utils.accepted_range:
+              min_value: 1
+              inclusive: true
+              severity: error
+
+      - name: device_ip_address
+        description: Device management IP address
+        tests:
+          - not_null:
+              severity: warn
+          - dbt_expectations.expect_column_values_to_match_regex:
+              regex: '^(\d{1,3}\.){3}\d{1,3}$'
+              severity: warn
+              row_condition: "device_ip_address IS NOT NULL"
+
+      - name: metric_name
+        description: Metric identifier string from CA Performance Management
+        tests:
+          - not_null:
+              severity: error
+
+      - name: metric_value_raw
+        description: Raw metric value from SNMP poll
+        tests:
+          - not_null:
+              severity: error
+          - dbt_utils.accepted_range:
+              min_value: 0
+              severity: error
+
+      - name: utilization_pct
+        description: Computed utilization percentage (0-100)
+        tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 100
+              severity: error
+              row_condition: "utilization_pct IS NOT NULL"
+
+      - name: metric_category
+        description: Parsed metric category
+        tests:
+          - not_null:
+              severity: warn
+          - accepted_values:
+              values: ['cpu', 'memory', 'interface_traffic', 'interface_errors',
+                       'interface_discards', 'availability', 'disk', 'environment', 'custom']
+              severity: warn
+
+      - name: threshold_status
+        description: Whether metric breaches warning/critical threshold
+        tests:
+          - accepted_values:
+              values: ['normal', 'warning', 'critical', 'unknown']
+              severity: error
+
+      - name: polled_at
+        description: Timestamp of SNMP poll
+        tests:
+          - not_null:
+              severity: error
+
+      - name: poll_duration_ms
+        description: Time taken for SNMP poll in milliseconds
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 30000
+              inclusive: true
+              severity: warn
+              row_condition: "poll_duration_ms IS NOT NULL"
+
+      - name: _source_system
+        description: Source system metadata
+        tests:
+          - accepted_values:
+              values: ['vertica_netops']
+              severity: error
+
+# ============================================================
+# CROSS-MODEL RELATIONSHIP TESTS
+# ============================================================
+# These tests validate referential integrity between models.
+# They ensure that device_id values in flow and metric staging
+# models correspond to valid devices in the events model.
+# ============================================================
+
+# Note: Add these as separate test files in tests/ directory
+# for cross-model relationship validation:
+#
+# tests/assert_flow_device_ids_valid.sql:
+#   SELECT DISTINCT f.exporter_id
+#   FROM {{ ref('stg_network_flows') }} f
+#   LEFT JOIN {{ ref('stg_device_metrics') }} dm ON f.exporter_id = dm.device_id
+#   WHERE dm.device_id IS NULL
+#
+# This catches cases where flow exporters are not known to
+# the CA Performance Management polling infrastructure.

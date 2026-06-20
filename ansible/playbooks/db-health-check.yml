@@ -1,0 +1,163 @@
+---
+# =============================================================================
+# playbooks/db-health-check.yml
+# DX NetOps Database Health Check Playbook
+# Runs connectivity and health checks across all database tiers.
+# Usage: ansible-playbook playbooks/db-health-check.yml -i inventory/prod.ini
+# =============================================================================
+
+- name: MySQL Health Check
+  hosts: mysql_servers
+  become: true
+  gather_facts: false
+  vars_files:
+    - "{{ inventory_dir }}/group_vars/mysql_servers/vault.yml"
+  vars:
+    conn_warning_pct: 75
+    conn_critical_pct: 90
+    replication_lag_warning_s: 30
+    replication_lag_critical_s: 120
+
+  tasks:
+    - name: Check MySQL service status
+      ansible.builtin.service_facts:
+
+    - name: Assert MySQL is running
+      ansible.builtin.assert:
+        that:
+          - "'mysql' in ansible_facts.services"
+          - ansible_facts.services['mysql']['state'] == 'running'
+        fail_msg: "CRITICAL: MySQL service is not running on {{ inventory_hostname }}"
+        success_msg: "MySQL service is running on {{ inventory_hostname }}"
+
+    - name: Get MySQL connection count
+      community.mysql.mysql_query:
+        login_user: root
+        login_password: "{{ vault_mysql_root_password }}"
+        query: "SHOW STATUS LIKE 'Threads_connected'"
+      register: conn_count_result
+      no_log: true
+
+    - name: Get MySQL max_connections
+      community.mysql.mysql_query:
+        login_user: root
+        login_password: "{{ vault_mysql_root_password }}"
+        query: "SHOW VARIABLES LIKE 'max_connections'"
+      register: max_conn_result
+      no_log: true
+
+    - name: Check replication status
+      community.mysql.mysql_query:
+        login_user: root
+        login_password: "{{ vault_mysql_root_password }}"
+        query: "SHOW REPLICA STATUS"
+      register: replica_status
+      no_log: true
+      ignore_errors: true  # Not all servers are replicas
+
+    - name: Get slow query count
+      community.mysql.mysql_query:
+        login_user: root
+        login_password: "{{ vault_mysql_root_password }}"
+        query: "SHOW STATUS LIKE 'Slow_queries'"
+      register: slow_queries_result
+      no_log: true
+
+    - name: Set health metrics
+      ansible.builtin.set_fact:
+        mysql_health:
+          host: "{{ inventory_hostname }}"
+          threads_connected: "{{ conn_count_result.query_result[0][0]['Value'] | int }}"
+          max_connections: "{{ max_conn_result.query_result[0][0]['Value'] | int }}"
+          slow_queries: "{{ slow_queries_result.query_result[0][0]['Value'] | int }}"
+          replication_lag_seconds: >-
+            {{ (replica_status.query_result[0][0]['Seconds_Behind_Source'] | default(0)) | int
+               if replica_status.query_result | length > 0 and
+                  replica_status.query_result[0] | length > 0
+               else -1 }}
+
+    - name: Warn on high connection usage
+      ansible.builtin.debug:
+        msg: "WARNING: MySQL connection usage {{ ((mysql_health.threads_connected / mysql_health.max_connections) * 100) | int }}% ({{ mysql_health.threads_connected }}/{{ mysql_health.max_connections }})"
+      when: >
+        (mysql_health.threads_connected | int) / (mysql_health.max_connections | int) * 100
+        > conn_warning_pct | int
+
+    - name: Print MySQL health
+      ansible.builtin.debug:
+        var: mysql_health
+
+- name: PostgreSQL Health Check
+  hosts: postgres_servers
+  become: true
+  become_user: postgres
+  gather_facts: false
+  vars_files:
+    - "{{ inventory_dir }}/group_vars/postgres_servers/vault.yml"
+
+  tasks:
+    - name: Check PostgreSQL is accepting connections
+      ansible.builtin.command: pg_isready -h localhost -p 5432
+      register: pg_ready
+      changed_when: false
+
+    - name: Assert PostgreSQL is ready
+      ansible.builtin.assert:
+        that: pg_ready.rc == 0
+        fail_msg: "CRITICAL: PostgreSQL is not accepting connections on {{ inventory_hostname }}"
+
+    - name: Get connection stats
+      ansible.builtin.command: >
+        psql -t -c "SELECT count(*) FROM pg_stat_activity WHERE state != 'idle'" portal
+      register: pg_connections
+      changed_when: false
+
+    - name: Get long-running queries
+      ansible.builtin.command: >
+        psql -t -c "SELECT count(*) FROM pg_stat_activity
+          WHERE state = 'active' AND now() - query_start > interval '5 minutes'" portal
+      register: long_queries
+      changed_when: false
+
+    - name: Print PostgreSQL health
+      ansible.builtin.debug:
+        msg:
+          - "PostgreSQL on {{ inventory_hostname }}:"
+          - "  Active connections: {{ pg_connections.stdout | trim }}"
+          - "  Long-running queries (>5min): {{ long_queries.stdout | trim }}"
+
+- name: Vertica Health Check
+  hosts: vertica_initiator
+  become: true
+  become_user: dbadmin
+  gather_facts: false
+
+  tasks:
+    - name: Check Vertica node states
+      ansible.builtin.command: >
+        /opt/vertica/bin/vsql -d netops_flow -t -c
+        "SELECT node_name, node_state FROM nodes ORDER BY node_name"
+      register: vertica_nodes
+      changed_when: false
+      ignore_errors: true
+
+    - name: Check Vertica K-safety
+      ansible.builtin.command: >
+        /opt/vertica/bin/vsql -d netops_flow -t -c
+        "SELECT current_fault_tolerance FROM fault_tolerance_status"
+      register: vertica_ksafe
+      changed_when: false
+      ignore_errors: true
+
+    - name: Print Vertica health
+      ansible.builtin.debug:
+        msg:
+          - "Vertica cluster status:"
+          - "{{ vertica_nodes.stdout }}"
+          - "Current K-safety: {{ vertica_ksafe.stdout | trim }}"
+      when: vertica_nodes.rc == 0
+
+    - name: Warn if Vertica unreachable
+      ansible.builtin.debug:
+        msg: "WARNING: Could not connect to Vertica on {{ inventory_hostname }}"
+      when: vertica_nodes.rc != 0

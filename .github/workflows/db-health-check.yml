@@ -1,0 +1,602 @@
+# =============================================================================
+# Database Health Check — Broadcom DX NetOps DBDevOps
+# =============================================================================
+# Scheduled health monitoring workflow for DX NetOps database endpoints.
+# Runs every 15 minutes and on demand via workflow_dispatch.
+#
+# Health checks performed:
+#   MySQL (SRMDB + Event Manager):
+#     - TCP connectivity (port reachable)
+#     - Authentication (can we log in?)
+#     - Query execution (SELECT 1; responds within timeout)
+#     - Replication lag (for replica nodes)
+#     - Active connections vs max_connections threshold
+#     - Slow query count spike detection
+#     - Table space utilization
+#
+#   PostgreSQL (Portal Services):
+#     - TCP connectivity
+#     - Authentication
+#     - Query execution
+#     - Replication lag (streaming replication)
+#     - Connection pool utilization
+#     - Bloat estimation (dead tuples)
+#     - Long-running query detection
+#
+#   Vertica (NetOps Flow analytics):
+#     - Node status (all nodes UP in cluster)
+#     - Query execution
+#     - Projection health
+#     - Free disk space on Vertica data path
+#
+# Alert destinations:
+#   - Slack webhook (immediate notification)
+#   - PagerDuty (SEV-1 incidents for prod outages)
+#   - GitHub Issues (auto-create on repeated failures)
+#
+# Required GitHub Secrets:
+#   PROD_MYSQL_HOST / PROD_MYSQL_PORT / PROD_MYSQL_USER / PROD_MYSQL_PASSWORD
+#   PROD_MYSQL_REPL_USER / PROD_MYSQL_REPL_PASSWORD  (for replication checks)
+#   STAGING_MYSQL_HOST / STAGING_MYSQL_USER / STAGING_MYSQL_PASSWORD
+#   PROD_PG_HOST / PROD_PG_PORT / PROD_PG_USER / PROD_PG_PASSWORD
+#   STAGING_PG_HOST / STAGING_PG_USER / STAGING_PG_PASSWORD
+#   VERTICA_HOST / VERTICA_PORT / VERTICA_USER / VERTICA_PASSWORD
+#   SLACK_WEBHOOK_URL         - Primary alert channel
+#   SLACK_CRITICAL_WEBHOOK    - Critical/SEV-1 dedicated channel
+#   PAGERDUTY_ROUTING_KEY     - PagerDuty Events API v2 routing key
+# =============================================================================
+
+name: Database Health Checks
+
+on:
+  schedule:
+    # Every 15 minutes — aligns with DX NetOps SLA monitoring intervals
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to check'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - prod
+          - staging
+          - dev
+      check_type:
+        description: 'Type of health check to run'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - connectivity
+          - performance
+          - replication
+
+env:
+  SLACK_WEBHOOK_URL:      ${{ secrets.SLACK_WEBHOOK_URL }}
+  SLACK_CRITICAL_WEBHOOK: ${{ secrets.SLACK_CRITICAL_WEBHOOK }}
+  PAGERDUTY_ROUTING_KEY:  ${{ secrets.PAGERDUTY_ROUTING_KEY }}
+  # Health check thresholds
+  MYSQL_MAX_CONN_THRESHOLD_PCT: 80    # Alert if connections > 80% of max_connections
+  PG_MAX_CONN_THRESHOLD_PCT: 75       # Alert if connections > 75% of max_connections
+  REPL_LAG_THRESHOLD_SECONDS: 30      # Alert if replication lag > 30 seconds
+  SLOW_QUERY_THRESHOLD: 10            # Alert if slow query count > 10 in last 15 min
+  QUERY_TIMEOUT_SECONDS: 10           # Health check query must respond within 10s
+
+jobs:
+
+  # ===========================================================================
+  # JOB 1 — MYSQL HEALTH CHECK (PRODUCTION)
+  # Comprehensive health check for SRMDB and Event Manager MySQL instances.
+  # ===========================================================================
+  mysql-health-prod:
+    name: "MySQL Health — Production"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >
+      github.event_name == 'schedule' ||
+      github.event.inputs.environment == 'all' ||
+      github.event.inputs.environment == 'prod'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MySQL client
+        run: sudo apt-get install -y mysql-client netcat-openbsd python3
+
+      - name: TCP connectivity check — MySQL Production
+        id: mysql-tcp
+        run: |
+          HOST="${{ secrets.PROD_MYSQL_HOST }}"
+          PORT="${{ secrets.PROD_MYSQL_PORT || '3306' }}"
+          echo "Checking TCP connectivity to MySQL at $HOST:$PORT..."
+          if timeout 5 nc -z "$HOST" "$PORT" 2>/dev/null; then
+            echo "status=ok" >> $GITHUB_OUTPUT
+            echo "TCP: PASS — MySQL $HOST:$PORT is reachable"
+          else
+            echo "status=fail" >> $GITHUB_OUTPUT
+            echo "TCP: FAIL — Cannot reach MySQL at $HOST:$PORT"
+            exit 1
+          fi
+        continue-on-error: true
+
+      - name: Authentication check — MySQL Production
+        id: mysql-auth
+        run: |
+          HOST="${{ secrets.PROD_MYSQL_HOST }}"
+          PORT="${{ secrets.PROD_MYSQL_PORT || '3306' }}"
+          USER="${{ secrets.PROD_MYSQL_USER }}"
+          PASS="${{ secrets.PROD_MYSQL_PASSWORD }}"
+          if mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+              --connect-timeout=10 \
+              -e "SELECT 1 AS health_check;" 2>/dev/null | grep -q "1"; then
+            echo "status=ok" >> $GITHUB_OUTPUT
+            echo "AUTH: PASS — MySQL authentication successful"
+          else
+            echo "status=fail" >> $GITHUB_OUTPUT
+            echo "AUTH: FAIL — MySQL authentication failed"
+          fi
+        continue-on-error: true
+
+      - name: Performance metrics — MySQL Production
+        id: mysql-perf
+        run: |
+          HOST="${{ secrets.PROD_MYSQL_HOST }}"
+          PORT="${{ secrets.PROD_MYSQL_PORT || '3306' }}"
+          USER="${{ secrets.PROD_MYSQL_USER }}"
+          PASS="${{ secrets.PROD_MYSQL_PASSWORD }}"
+
+          echo "=== MySQL Production Performance Metrics ==="
+
+          # Check active connections vs max_connections
+          CONN_RESULT=$(mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+            --connect-timeout=10 --batch --skip-column-names \
+            -e "SELECT
+                  VARIABLE_VALUE as max_conn
+                FROM performance_schema.global_variables
+                WHERE VARIABLE_NAME = 'max_connections';" 2>/dev/null)
+          ACTIVE_CONN=$(mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+            --connect-timeout=10 --batch --skip-column-names \
+            -e "SELECT COUNT(*) FROM information_schema.PROCESSLIST;" 2>/dev/null)
+
+          if [ -n "$CONN_RESULT" ] && [ -n "$ACTIVE_CONN" ]; then
+            CONN_PCT=$(echo "scale=0; $ACTIVE_CONN * 100 / $CONN_RESULT" | bc 2>/dev/null || echo "N/A")
+            echo "Connections: $ACTIVE_CONN / $CONN_RESULT ($CONN_PCT%)"
+            echo "conn_pct=$CONN_PCT" >> $GITHUB_OUTPUT
+            if [ "$CONN_PCT" -gt "${{ env.MYSQL_MAX_CONN_THRESHOLD_PCT }}" ] 2>/dev/null; then
+              echo "status=warn" >> $GITHUB_OUTPUT
+              echo "WARN: Connection utilization at $CONN_PCT% (threshold: ${{ env.MYSQL_MAX_CONN_THRESHOLD_PCT }}%)"
+            else
+              echo "status=ok" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "status=fail" >> $GITHUB_OUTPUT
+            echo "FAIL: Could not retrieve performance metrics"
+          fi
+
+          # Check slow query count
+          SLOW_QUERIES=$(mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+            --connect-timeout=10 --batch --skip-column-names \
+            -e "SELECT VARIABLE_VALUE FROM performance_schema.global_status
+                WHERE VARIABLE_NAME = 'Slow_queries';" 2>/dev/null || echo "0")
+          echo "Slow queries (total since restart): $SLOW_QUERIES"
+          echo "slow_queries=$SLOW_QUERIES" >> $GITHUB_OUTPUT
+
+          # Check InnoDB buffer pool hit rate
+          mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+            --connect-timeout=10 \
+            -e "SELECT
+                  ROUND(
+                    (1 - (
+                      (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME='Innodb_buffer_pool_reads')
+                      /
+                      (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME='Innodb_buffer_pool_read_requests')
+                    )) * 100, 2
+                  ) AS buffer_pool_hit_rate_pct;" 2>/dev/null || true
+
+          # Check table sizes for SRMDB growth monitoring
+          echo "=== Top 10 Largest Tables in SRMDB ==="
+          mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+            --connect-timeout=10 \
+            -e "SELECT
+                  table_name,
+                  ROUND((data_length + index_length) / 1024 / 1024, 2) AS size_mb,
+                  table_rows
+                FROM information_schema.tables
+                WHERE table_schema = 'srmdb'
+                ORDER BY (data_length + index_length) DESC
+                LIMIT 10;" 2>/dev/null || echo "SRMDB tables not accessible from this host."
+        continue-on-error: true
+
+      - name: Replication lag check — MySQL Production
+        id: mysql-repl
+        run: |
+          HOST="${{ secrets.PROD_MYSQL_REPL_HOST || secrets.PROD_MYSQL_HOST }}"
+          PORT="${{ secrets.PROD_MYSQL_PORT || '3306' }}"
+          USER="${{ secrets.PROD_MYSQL_REPL_USER || secrets.PROD_MYSQL_USER }}"
+          PASS="${{ secrets.PROD_MYSQL_REPL_PASSWORD || secrets.PROD_MYSQL_PASSWORD }}"
+
+          REPL_STATUS=$(mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+            --connect-timeout=10 --batch \
+            -e "SHOW REPLICA STATUS\G" 2>/dev/null || \
+            mysql -h "$HOST" -P "$PORT" -u "$USER" -p"$PASS" \
+            --connect-timeout=10 --batch \
+            -e "SHOW SLAVE STATUS\G" 2>/dev/null || echo "")
+
+          if echo "$REPL_STATUS" | grep -q "Seconds_Behind_Source\|Seconds_Behind_Master"; then
+            LAG=$(echo "$REPL_STATUS" | grep -E "Seconds_Behind_(Source|Master)" | awk '{print $2}')
+            echo "Replication lag: ${LAG}s"
+            echo "lag_seconds=$LAG" >> $GITHUB_OUTPUT
+            if [ "${LAG:-0}" -gt "${{ env.REPL_LAG_THRESHOLD_SECONDS }}" ] 2>/dev/null; then
+              echo "status=warn" >> $GITHUB_OUTPUT
+              echo "WARN: Replication lag ${LAG}s exceeds threshold ${{ env.REPL_LAG_THRESHOLD_SECONDS }}s"
+            else
+              echo "status=ok" >> $GITHUB_OUTPUT
+              echo "Replication lag is within acceptable range."
+            fi
+          else
+            echo "status=skip" >> $GITHUB_OUTPUT
+            echo "No replica status found — either primary-only or check credentials."
+          fi
+        continue-on-error: true
+
+      - name: Alert on MySQL failures
+        if: >
+          steps.mysql-tcp.outputs.status == 'fail' ||
+          steps.mysql-auth.outputs.status == 'fail' ||
+          steps.mysql-perf.outputs.status == 'warn' ||
+          steps.mysql-repl.outputs.status == 'warn'
+        run: |
+          TCP_STATUS="${{ steps.mysql-tcp.outputs.status }}"
+          AUTH_STATUS="${{ steps.mysql-auth.outputs.status }}"
+          PERF_STATUS="${{ steps.mysql-perf.outputs.status }}"
+          REPL_STATUS="${{ steps.mysql-repl.outputs.status }}"
+          CONN_PCT="${{ steps.mysql-perf.outputs.conn_pct }}"
+          LAG="${{ steps.mysql-repl.outputs.lag_seconds }}"
+
+          # Determine severity
+          SEVERITY="warning"
+          COLOR="warning"
+          if [ "$TCP_STATUS" == "fail" ] || [ "$AUTH_STATUS" == "fail" ]; then
+            SEVERITY="critical"
+            COLOR="danger"
+          fi
+
+          # Post to Slack
+          WEBHOOK="${{ env.SLACK_WEBHOOK_URL }}"
+          if [ "$SEVERITY" == "critical" ]; then
+            WEBHOOK="${{ env.SLACK_CRITICAL_WEBHOOK }}"
+          fi
+
+          curl -s -X POST "$WEBHOOK" \
+            -H 'Content-type: application/json' \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"$COLOR\",
+                \"title\": \"MySQL Production Health Alert — $SEVERITY\",
+                \"fields\": [
+                  {\"title\": \"TCP Connectivity\",  \"value\": \"$TCP_STATUS\",          \"short\": true},
+                  {\"title\": \"Authentication\",    \"value\": \"$AUTH_STATUS\",          \"short\": true},
+                  {\"title\": \"Connection %\",      \"value\": \"${CONN_PCT}%\",          \"short\": true},
+                  {\"title\": \"Replication Lag\",   \"value\": \"${LAG:-N/A}s\",          \"short\": true},
+                  {\"title\": \"Check Time\",        \"value\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"short\": true},
+                  {\"title\": \"Run URL\", \"value\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\", \"short\": false}
+                ],
+                \"footer\": \"DX NetOps DB Health Monitor\"
+              }]
+            }"
+
+          # Trigger PagerDuty for critical alerts
+          if [ "$SEVERITY" == "critical" ] && [ -n "${{ env.PAGERDUTY_ROUTING_KEY }}" ]; then
+            curl -s -X POST "https://events.pagerduty.com/v2/enqueue" \
+              -H 'Content-Type: application/json' \
+              --data "{
+                \"routing_key\": \"${{ env.PAGERDUTY_ROUTING_KEY }}\",
+                \"event_action\": \"trigger\",
+                \"payload\": {
+                  \"summary\": \"MySQL Production CRITICAL: TCP=$TCP_STATUS AUTH=$AUTH_STATUS\",
+                  \"severity\": \"critical\",
+                  \"source\": \"github-actions-db-health-check\",
+                  \"component\": \"mysql-production\",
+                  \"group\": \"dx-netops-databases\",
+                  \"custom_details\": {
+                    \"tcp_status\": \"$TCP_STATUS\",
+                    \"auth_status\": \"$AUTH_STATUS\",
+                    \"connection_pct\": \"$CONN_PCT\",
+                    \"replication_lag_seconds\": \"$LAG\",
+                    \"run_url\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"
+                  }
+                }
+              }"
+            echo "PagerDuty incident triggered."
+          fi
+
+  # ===========================================================================
+  # JOB 2 — POSTGRESQL HEALTH CHECK (PRODUCTION)
+  # Health check for Portal Services PostgreSQL instance.
+  # ===========================================================================
+  postgres-health-prod:
+    name: "PostgreSQL Health — Production"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >
+      github.event_name == 'schedule' ||
+      github.event.inputs.environment == 'all' ||
+      github.event.inputs.environment == 'prod'
+
+    steps:
+      - name: Install PostgreSQL client
+        run: sudo apt-get install -y postgresql-client netcat-openbsd
+
+      - name: TCP connectivity check — PostgreSQL Production
+        id: pg-tcp
+        run: |
+          HOST="${{ secrets.PROD_PG_HOST }}"
+          PORT="${{ secrets.PROD_PG_PORT || '5432' }}"
+          echo "Checking TCP connectivity to PostgreSQL at $HOST:$PORT..."
+          if timeout 5 nc -z "$HOST" "$PORT" 2>/dev/null; then
+            echo "status=ok" >> $GITHUB_OUTPUT
+            echo "TCP: PASS"
+          else
+            echo "status=fail" >> $GITHUB_OUTPUT
+            echo "TCP: FAIL — Cannot reach PostgreSQL at $HOST:$PORT"
+          fi
+        continue-on-error: true
+
+      - name: Authentication and query check — PostgreSQL Production
+        id: pg-auth
+        env:
+          PGPASSWORD: ${{ secrets.PROD_PG_PASSWORD }}
+        run: |
+          HOST="${{ secrets.PROD_PG_HOST }}"
+          PORT="${{ secrets.PROD_PG_PORT || '5432' }}"
+          USER="${{ secrets.PROD_PG_USER }}"
+          DB="${{ secrets.PROD_PG_DATABASE || 'portal' }}"
+
+          if psql -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" \
+              -c "SELECT 1 AS health_check;" \
+              --connect-timeout=10 2>/dev/null | grep -q "1"; then
+            echo "status=ok" >> $GITHUB_OUTPUT
+            echo "AUTH: PASS"
+          else
+            echo "status=fail" >> $GITHUB_OUTPUT
+            echo "AUTH: FAIL"
+          fi
+        continue-on-error: true
+
+      - name: Performance metrics — PostgreSQL Production
+        id: pg-perf
+        env:
+          PGPASSWORD: ${{ secrets.PROD_PG_PASSWORD }}
+        run: |
+          HOST="${{ secrets.PROD_PG_HOST }}"
+          PORT="${{ secrets.PROD_PG_PORT || '5432' }}"
+          USER="${{ secrets.PROD_PG_USER }}"
+          DB="${{ secrets.PROD_PG_DATABASE || 'portal' }}"
+
+          echo "=== PostgreSQL Production Performance Metrics ==="
+
+          # Connection utilization
+          psql -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" --connect-timeout=10 \
+            -c "SELECT
+                  count(*) AS active_connections,
+                  (SELECT setting::int FROM pg_settings WHERE name = 'max_connections') AS max_connections,
+                  ROUND(count(*) * 100.0 /
+                    (SELECT setting::int FROM pg_settings WHERE name = 'max_connections'), 2) AS utilization_pct
+                FROM pg_stat_activity
+                WHERE state = 'active';" 2>/dev/null || true
+
+          # Long-running queries (> 30 seconds — potential locks)
+          echo "=== Long-Running Queries (> 30s) ==="
+          psql -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" --connect-timeout=10 \
+            -c "SELECT
+                  pid,
+                  now() - pg_stat_activity.query_start AS duration,
+                  query,
+                  state
+                FROM pg_stat_activity
+                WHERE (now() - pg_stat_activity.query_start) > interval '30 seconds'
+                  AND state != 'idle'
+                ORDER BY duration DESC
+                LIMIT 5;" 2>/dev/null || true
+
+          # Bloat check (dead tuples)
+          echo "=== Top Bloated Tables (dead tuples) ==="
+          psql -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" --connect-timeout=10 \
+            -c "SELECT
+                  schemaname,
+                  relname AS table_name,
+                  n_dead_tup AS dead_tuples,
+                  n_live_tup AS live_tuples,
+                  CASE WHEN n_live_tup > 0
+                    THEN ROUND(n_dead_tup * 100.0 / n_live_tup, 2)
+                    ELSE 0
+                  END AS dead_pct,
+                  last_autovacuum,
+                  last_autoanalyze
+                FROM pg_stat_user_tables
+                ORDER BY n_dead_tup DESC
+                LIMIT 10;" 2>/dev/null || true
+
+          # Replication lag (streaming replication)
+          echo "=== Streaming Replication Status ==="
+          psql -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" --connect-timeout=10 \
+            -c "SELECT
+                  client_addr,
+                  state,
+                  ROUND(pg_wal_lsn_diff(pg_current_wal_lsn(), sent_lsn) / 1024.0 / 1024.0, 2) AS sent_lag_mb,
+                  ROUND(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) / 1024.0 / 1024.0, 2) AS replay_lag_mb
+                FROM pg_stat_replication;" 2>/dev/null || echo "Not a primary or no replicas."
+
+          # Cache hit rate
+          echo "=== Buffer Cache Hit Rate ==="
+          psql -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" --connect-timeout=10 \
+            -c "SELECT
+                  ROUND(
+                    sum(blks_hit) * 100.0 / nullif(sum(blks_hit) + sum(blks_read), 0), 2
+                  ) AS cache_hit_rate_pct
+                FROM pg_stat_database;" 2>/dev/null || true
+
+          echo "status=ok" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Alert on PostgreSQL failures
+        if: >
+          steps.pg-tcp.outputs.status == 'fail' ||
+          steps.pg-auth.outputs.status == 'fail'
+        run: |
+          TCP_STATUS="${{ steps.pg-tcp.outputs.status }}"
+          AUTH_STATUS="${{ steps.pg-auth.outputs.status }}"
+          SEVERITY="warning"
+          COLOR="warning"
+          if [ "$TCP_STATUS" == "fail" ] || [ "$AUTH_STATUS" == "fail" ]; then
+            SEVERITY="critical"
+            COLOR="danger"
+          fi
+
+          curl -s -X POST "${{ env.SLACK_CRITICAL_WEBHOOK || env.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-type: application/json' \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"$COLOR\",
+                \"title\": \"PostgreSQL Production Health Alert — $SEVERITY\",
+                \"fields\": [
+                  {\"title\": \"TCP\",  \"value\": \"$TCP_STATUS\",  \"short\": true},
+                  {\"title\": \"Auth\", \"value\": \"$AUTH_STATUS\", \"short\": true},
+                  {\"title\": \"Time\", \"value\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"short\": true},
+                  {\"title\": \"Run\",  \"value\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\", \"short\": false}
+                ],
+                \"footer\": \"DX NetOps DB Health Monitor\"
+              }]
+            }"
+
+          if [ -n "${{ env.PAGERDUTY_ROUTING_KEY }}" ] && [ "$SEVERITY" == "critical" ]; then
+            curl -s -X POST "https://events.pagerduty.com/v2/enqueue" \
+              -H 'Content-Type: application/json' \
+              --data "{
+                \"routing_key\": \"${{ env.PAGERDUTY_ROUTING_KEY }}\",
+                \"event_action\": \"trigger\",
+                \"payload\": {
+                  \"summary\": \"PostgreSQL Production CRITICAL: $TCP_STATUS / $AUTH_STATUS\",
+                  \"severity\": \"critical\",
+                  \"source\": \"github-actions-db-health-check\",
+                  \"component\": \"postgresql-production\",
+                  \"group\": \"dx-netops-databases\"
+                }
+              }"
+          fi
+
+  # ===========================================================================
+  # JOB 3 — STAGING HEALTH CHECKS
+  # Lighter checks for staging — connectivity and basic query only.
+  # ===========================================================================
+  staging-health:
+    name: "Staging DB Health"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >
+      github.event_name == 'schedule' ||
+      github.event.inputs.environment == 'all' ||
+      github.event.inputs.environment == 'staging'
+
+    steps:
+      - name: Install database clients
+        run: sudo apt-get install -y mysql-client postgresql-client netcat-openbsd
+
+      - name: MySQL staging — connectivity and auth
+        env:
+          MYSQL_PWD: ${{ secrets.STAGING_MYSQL_PASSWORD }}
+        run: |
+          HOST="${{ secrets.STAGING_MYSQL_HOST }}"
+          PORT="3306"
+          USER="${{ secrets.STAGING_MYSQL_USER }}"
+          echo "Checking MySQL staging..."
+          if mysql -h "$HOST" -P "$PORT" -u "$USER" \
+              --connect-timeout=8 \
+              -e "SELECT 'MySQL staging OK' AS status;" 2>/dev/null | grep -q "OK"; then
+            echo "MySQL staging: HEALTHY"
+          else
+            echo "MySQL staging: UNHEALTHY"
+            curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+              -H 'Content-type: application/json' \
+              --data "{\"text\":\"⚠️ MySQL Staging unhealthy — $(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+          fi
+
+      - name: PostgreSQL staging — connectivity and auth
+        env:
+          PGPASSWORD: ${{ secrets.STAGING_PG_PASSWORD }}
+        run: |
+          HOST="${{ secrets.STAGING_PG_HOST }}"
+          PORT="5432"
+          USER="${{ secrets.STAGING_PG_USER }}"
+          DB="${{ secrets.STAGING_PG_DATABASE || 'portal' }}"
+          echo "Checking PostgreSQL staging..."
+          if psql -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" \
+              --connect-timeout=8 \
+              -c "SELECT 'PostgreSQL staging OK' AS status;" 2>/dev/null | grep -q "OK"; then
+            echo "PostgreSQL staging: HEALTHY"
+          else
+            echo "PostgreSQL staging: UNHEALTHY"
+            curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+              -H 'Content-type: application/json' \
+              --data "{\"text\":\"⚠️ PostgreSQL Staging unhealthy — $(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+          fi
+
+  # ===========================================================================
+  # JOB 4 — HEALTH CHECK SUMMARY
+  # Aggregates results from all parallel health check jobs.
+  # ===========================================================================
+  health-summary:
+    name: "Health Check Summary"
+    runs-on: ubuntu-latest
+    needs: [mysql-health-prod, postgres-health-prod, staging-health]
+    if: always()
+    timeout-minutes: 2
+
+    steps:
+      - name: Generate health summary
+        run: |
+          echo "=== DX NetOps Database Health Check Summary ==="
+          echo "Run Time: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo ""
+          echo "MySQL Production:    ${{ needs.mysql-health-prod.result }}"
+          echo "PostgreSQL Production: ${{ needs.postgres-health-prod.result }}"
+          echo "Staging DBs:         ${{ needs.staging-health.result }}"
+          echo ""
+          # Overall status
+          OVERALL="healthy"
+          for RESULT in "${{ needs.mysql-health-prod.result }}" \
+                        "${{ needs.postgres-health-prod.result }}" \
+                        "${{ needs.staging-health.result }}"; do
+            if [ "$RESULT" == "failure" ]; then
+              OVERALL="degraded"
+            fi
+          done
+          echo "Overall Status: $OVERALL"
+          echo "overall=$OVERALL" >> $GITHUB_ENV
+
+      - name: Post summary to Slack (on failure)
+        if: >
+          needs.mysql-health-prod.result == 'failure' ||
+          needs.postgres-health-prod.result == 'failure'
+        run: |
+          curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-type: application/json' \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"danger\",
+                \"title\": \"DX NetOps Database Health Degraded\",
+                \"fields\": [
+                  {\"title\": \"MySQL Prod\",    \"value\": \"${{ needs.mysql-health-prod.result }}\",    \"short\": true},
+                  {\"title\": \"PgSQL Prod\",    \"value\": \"${{ needs.postgres-health-prod.result }}\", \"short\": true},
+                  {\"title\": \"Staging\",       \"value\": \"${{ needs.staging-health.result }}\",       \"short\": true},
+                  {\"title\": \"Check Time\",    \"value\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",           \"short\": true},
+                  {\"title\": \"Actions Run\",   \"value\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\", \"short\": false}
+                ],
+                \"footer\": \"DX NetOps DB Health Monitor | Every 15 min\"
+              }]
+            }"

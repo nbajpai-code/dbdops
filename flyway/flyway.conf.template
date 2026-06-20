@@ -1,0 +1,84 @@
+# =============================================================================
+# flyway.conf.template — Flyway Configuration Template
+# Copy to flyway.conf and fill in real values.
+# NEVER commit flyway.conf — it contains credentials (see .gitignore).
+# =============================================================================
+
+# ── Database Connection ───────────────────────────────────────────────────────
+# MySQL example:
+flyway.url=jdbc:mysql://localhost:3306/srmdb?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+# PostgreSQL example:
+# flyway.url=jdbc:postgresql://localhost:5432/portal?sslmode=prefer
+
+flyway.user=CHANGE_ME
+flyway.password=CHANGE_ME
+
+# ── Schema ────────────────────────────────────────────────────────────────────
+# The schema(s) Flyway manages. First schema is the default.
+flyway.schemas=srmdb
+# flyway.schemas=portal        # For PostgreSQL
+
+# Default schema for objects created without explicit schema
+flyway.defaultSchema=srmdb
+
+# ── Migration Locations ───────────────────────────────────────────────────────
+# Can be filesystem paths or classpath locations
+flyway.locations=filesystem:sql
+# flyway.locations=filesystem:mysql,classpath:db/migration   # multiple locations
+
+# ── Baseline ─────────────────────────────────────────────────────────────────
+# Set to true when adopting Flyway on an existing database
+flyway.baselineOnMigrate=false
+flyway.baselineVersion=1
+flyway.baselineDescription=Flyway Baseline
+
+# ── Validation ────────────────────────────────────────────────────────────────
+# Validate applied migrations against current scripts on startup
+flyway.validateOnMigrate=true
+
+# Allow migrations to be applied out of version order (dev only)
+flyway.outOfOrder=false
+
+# Ignore missing migrations (useful when removing old migrations from repo)
+flyway.ignoreMissingMigrations=false
+
+# ── History Table ─────────────────────────────────────────────────────────────
+# Name of the schema history table (default: flyway_schema_history)
+flyway.table=flyway_schema_history
+
+# ── Encoding & Character Set ──────────────────────────────────────────────────
+flyway.encoding=UTF-8
+
+# ── Placeholders ─────────────────────────────────────────────────────────────
+# Use ${placeholder} syntax in SQL scripts; define values here
+# flyway.placeholders.environment=dev
+# flyway.placeholders.schema_owner=srmdb_admin
+
+# ── Target Version ────────────────────────────────────────────────────────────
+# Migrate only up to this version (useful for partial deploys)
+# flyway.target=2.1
+
+# ── Mixed (DDL + DML in same migration) ──────────────────────────────────────
+flyway.mixed=false
+
+# ── Group (run all migrations in single transaction) ─────────────────────────
+flyway.group=false
+
+# ── Dry Run (Flyway Teams only) ───────────────────────────────────────────────
+# flyway.dryRunOutput=/tmp/flyway_dryrun.sql
+
+# ── Connect Retries ───────────────────────────────────────────────────────────
+flyway.connectRetries=3
+flyway.connectRetriesInterval=5
+
+# ── Lock Retry ────────────────────────────────────────────────────────────────
+flyway.lockRetryCount=50
+
+# ── JDBC Driver ───────────────────────────────────────────────────────────────
+# Flyway auto-detects drivers; set explicitly if needed
+# flyway.driver=com.mysql.cj.jdbc.Driver
+# flyway.driver=org.postgresql.Driver
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+# Options: DEBUG, INFO, WARN, ERROR
+# flyway.loggers=slf4j

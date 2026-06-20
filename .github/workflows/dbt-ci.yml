@@ -1,0 +1,521 @@
+# =============================================================================
+# dbt CI Pipeline — Broadcom DX NetOps DBDevOps
+# =============================================================================
+# This workflow runs dbt (data build tool) CI for the DX NetOps analytics layer.
+#
+# dbt is used in DX NetOps to:
+#   - Build and test transformation models on top of Vertica (analytics) and
+#     PostgreSQL (portal reporting) databases
+#   - Define SLA calculation logic as version-controlled SQL models
+#   - Enforce data quality tests on network performance metrics
+#   - Generate documentation for the DX NetOps data model
+#
+# Slim CI Strategy:
+#   PRs run only models modified in the current branch (state:modified+).
+#   This avoids re-running all models and keeps CI fast even at scale.
+#   Requires dbt artifacts (manifest.json) from the last production run.
+#
+# Directory layout expected:
+#   dbt/
+#     dbt_project.yml
+#     profiles/
+#       profiles.yml       → references env vars for connection
+#     models/
+#       staging/           → raw → staging transformations
+#       intermediate/      → business logic layer
+#       marts/             → final analytical models (SLA, availability, etc.)
+#     tests/
+#     seeds/
+#     macros/
+#     target/              → compiled artifacts (gitignored)
+#
+# Required GitHub Secrets:
+#   VERTICA_HOST / VERTICA_PORT / VERTICA_DATABASE
+#   VERTICA_USER / VERTICA_PASSWORD / VERTICA_SCHEMA
+#   PG_HOST / PG_PORT / PG_DATABASE / PG_USER / PG_PASSWORD
+#   SLACK_WEBHOOK_URL
+#   GH_TOKEN
+# =============================================================================
+
+name: dbt CI Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'dbt/**'
+      - '.github/workflows/dbt-ci.yml'
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'dbt/**'
+      - '.github/workflows/dbt-ci.yml'
+  workflow_dispatch:
+    inputs:
+      full_refresh:
+        description: 'Run dbt with --full-refresh (rebuilds incremental models)'
+        required: false
+        default: 'false'
+        type: boolean
+      select:
+        description: 'dbt --select expression (default: all models)'
+        required: false
+        default: ''
+        type: string
+
+env:
+  DBT_IMAGE: ghcr.io/dbt-labs/dbt-postgres:1.8.3
+  # Switch to dbt-vertica image for Vertica targets:
+  # DBT_IMAGE: mathieuknol/dbt-vertica:latest
+  SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+  DBT_PROFILES_DIR: /dbt/profiles
+
+concurrency:
+  group: dbt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  # ===========================================================================
+  # JOB 1 — DBT DEPS
+  # Install dbt packages defined in packages.yml.
+  # Caches the dbt_packages directory between runs for speed.
+  # ===========================================================================
+  dbt-deps:
+    name: "dbt deps (install packages)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache dbt packages
+        uses: actions/cache@v4
+        with:
+          path: dbt/dbt_packages
+          key: dbt-packages-${{ hashFiles('dbt/packages.yml') }}
+          restore-keys: |
+            dbt-packages-
+
+      - name: Run dbt deps
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/dbt:/dbt" \
+            -w /dbt \
+            -e DBT_PROFILES_DIR=/dbt/profiles \
+            ${{ env.DBT_IMAGE }} \
+            dbt deps --project-dir /dbt
+          echo "dbt packages installed."
+
+      - name: Upload dbt_packages as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-packages
+          path: dbt/dbt_packages
+          retention-days: 1
+
+  # ===========================================================================
+  # JOB 2 — DBT PARSE
+  # Parse and compile all models without executing against the database.
+  # Catches:
+  #   - Jinja syntax errors in SQL models
+  #   - Invalid ref() or source() calls
+  #   - Circular dependencies in the DAG
+  #   - Schema.yml validation errors
+  # ===========================================================================
+  dbt-parse:
+    name: "dbt parse & compile"
+    runs-on: ubuntu-latest
+    needs: [dbt-deps]
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: dbt_ci_parse
+          POSTGRES_USER: dbt_ci
+          POSTGRES_PASSWORD: dbt_ci_parse_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U dbt_ci -d dbt_ci_parse"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download dbt packages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dbt-packages
+          path: dbt/dbt_packages
+
+      - name: Create dbt profiles.yml for CI (PostgreSQL)
+        run: |
+          mkdir -p dbt/profiles
+          cat > dbt/profiles/profiles.yml << 'EOF'
+          # CI profile — uses local service container PostgreSQL
+          # In production, this is replaced by the actual Vertica profile
+          netops_analytics:
+            target: ci
+            outputs:
+              ci:
+                type: postgres
+                host: "127.0.0.1"
+                port: 5432
+                user: dbt_ci
+                pass: dbt_ci_parse_pass
+                dbname: dbt_ci_parse
+                schema: dbt_ci
+                threads: 4
+                connect_timeout: 10
+          EOF
+
+      - name: dbt parse — validate DAG and model syntax
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/dbt:/dbt" \
+            -w /dbt \
+            -e DBT_PROFILES_DIR=/dbt/profiles \
+            ${{ env.DBT_IMAGE }} \
+            dbt parse --project-dir /dbt --profiles-dir /dbt/profiles
+          echo "dbt parse complete — no syntax or ref() errors."
+
+      - name: dbt compile — generate runnable SQL
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/dbt:/dbt" \
+            -w /dbt \
+            -e DBT_PROFILES_DIR=/dbt/profiles \
+            ${{ env.DBT_IMAGE }} \
+            dbt compile --project-dir /dbt --profiles-dir /dbt/profiles
+          echo "dbt compile complete."
+
+      - name: Upload compiled manifest.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-manifest-compile
+          path: dbt/target/manifest.json
+          retention-days: 7
+
+      - name: Check model count and DAG summary
+        run: |
+          if [ -f dbt/target/manifest.json ]; then
+            python3 - <<'PYEOF'
+          import json, sys
+          with open("dbt/target/manifest.json") as f:
+              manifest = json.load(f)
+          nodes = manifest.get("nodes", {})
+          models = [k for k in nodes if k.startswith("model.")]
+          tests  = [k for k in nodes if k.startswith("test.")]
+          sources = manifest.get("sources", {})
+          print(f"Models:  {len(models)}")
+          print(f"Tests:   {len(tests)}")
+          print(f"Sources: {len(sources)}")
+          # Check for models without tests (data quality gate)
+          untested = [n for n in models if not any(
+              n.replace("model.", "test.") in t for t in tests
+          )]
+          if untested:
+              print(f"WARNING: {len(untested)} model(s) have no tests defined.")
+              for u in untested[:10]:
+                  print(f"  - {u}")
+          PYEOF
+          fi
+
+  # ===========================================================================
+  # JOB 3 — DBT TEST (SLIM CI)
+  # Runs only on models changed in this PR/push using dbt's state comparison.
+  # Uses --select state:modified+ to include downstream models (graph operators).
+  # Requires the production manifest.json from the last successful main run.
+  # ===========================================================================
+  dbt-test:
+    name: "dbt test (Slim CI)"
+    runs-on: ubuntu-latest
+    needs: [dbt-parse]
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: dbt_ci_test
+          POSTGRES_USER: dbt_ci
+          POSTGRES_PASSWORD: dbt_ci_test_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U dbt_ci -d dbt_ci_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download dbt packages
+        uses: actions/download-artifact@v4
+        with:
+          name: dbt-packages
+          path: dbt/dbt_packages
+
+      - name: Download production manifest (for slim CI state comparison)
+        # The production manifest is uploaded after each successful main deploy.
+        # This enables state:modified+ selection — only changed models + dependents.
+        uses: actions/download-artifact@v4
+        with:
+          name: dbt-manifest-production
+          path: dbt/prod-state
+        continue-on-error: true  # First run: no production manifest yet → full run
+
+      - name: Create dbt CI profile
+        run: |
+          mkdir -p dbt/profiles
+          cat > dbt/profiles/profiles.yml << 'EOF'
+          netops_analytics:
+            target: ci
+            outputs:
+              ci:
+                type: postgres
+                host: "127.0.0.1"
+                port: 5432
+                user: dbt_ci
+                pass: dbt_ci_test_pass
+                dbname: dbt_ci_test
+                schema: dbt_ci_{{ env_var('GITHUB_RUN_ID', 'local') }}
+                threads: 4
+                connect_timeout: 10
+          EOF
+
+      - name: Determine dbt select expression
+        id: select
+        run: |
+          MANUAL_SELECT="${{ github.event.inputs.select }}"
+          PROD_MANIFEST="dbt/prod-state/manifest.json"
+          if [ -n "$MANUAL_SELECT" ]; then
+            echo "select=$MANUAL_SELECT" >> $GITHUB_OUTPUT
+            echo "Using manual select: $MANUAL_SELECT"
+          elif [ -f "$PROD_MANIFEST" ]; then
+            echo "select=state:modified+" >> $GITHUB_OUTPUT
+            echo "Using slim CI: state:modified+"
+          else
+            echo "select=" >> $GITHUB_OUTPUT
+            echo "No production manifest found — running all models."
+          fi
+
+      - name: dbt seed — load CSV seed data
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/dbt:/dbt" \
+            -w /dbt \
+            -e DBT_PROFILES_DIR=/dbt/profiles \
+            -e GITHUB_RUN_ID="${{ github.run_id }}" \
+            ${{ env.DBT_IMAGE }} \
+            dbt seed --project-dir /dbt --profiles-dir /dbt/profiles
+          echo "Seeds loaded."
+
+      - name: dbt run — build modified models
+        id: dbt-run
+        run: |
+          SELECT="${{ steps.select.outputs.select }}"
+          FULL_REFRESH_FLAG=""
+          if [ "${{ github.event.inputs.full_refresh }}" == "true" ]; then
+            FULL_REFRESH_FLAG="--full-refresh"
+          fi
+          STATE_FLAG=""
+          if [ "$SELECT" == "state:modified+" ]; then
+            STATE_FLAG="--state dbt/prod-state"
+          fi
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/dbt:/dbt" \
+            -w /dbt \
+            -e DBT_PROFILES_DIR=/dbt/profiles \
+            -e GITHUB_RUN_ID="${{ github.run_id }}" \
+            ${{ env.DBT_IMAGE }} \
+            dbt run \
+              --project-dir /dbt \
+              --profiles-dir /dbt/profiles \
+              ${SELECT:+--select "$SELECT"} \
+              ${STATE_FLAG} \
+              ${FULL_REFRESH_FLAG} \
+              --no-write-json 2>&1 | tee /tmp/dbt-run-output.txt
+          echo "exit_code=$?" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: dbt test — run schema and data quality tests
+        id: dbt-test
+        run: |
+          SELECT="${{ steps.select.outputs.select }}"
+          STATE_FLAG=""
+          if [ "$SELECT" == "state:modified+" ]; then
+            STATE_FLAG="--state dbt/prod-state"
+          fi
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/dbt:/dbt" \
+            -w /dbt \
+            -e DBT_PROFILES_DIR=/dbt/profiles \
+            -e GITHUB_RUN_ID="${{ github.run_id }}" \
+            ${{ env.DBT_IMAGE }} \
+            dbt test \
+              --project-dir /dbt \
+              --profiles-dir /dbt/profiles \
+              ${SELECT:+--select "$SELECT"} \
+              ${STATE_FLAG} \
+              --store-failures 2>&1 | tee /tmp/dbt-test-output.txt
+          echo "exit_code=$?" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Upload dbt artifacts (run_results, manifest)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-artifacts-pr-${{ github.run_id }}
+          path: |
+            dbt/target/manifest.json
+            dbt/target/run_results.json
+            dbt/target/catalog.json
+          retention-days: 30
+
+      - name: Parse dbt test results and post PR comment
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          github-token: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+
+            let runOutput  = '';
+            let testOutput = '';
+            try { runOutput  = fs.readFileSync('/tmp/dbt-run-output.txt',  'utf8'); } catch {}
+            try { testOutput = fs.readFileSync('/tmp/dbt-test-output.txt', 'utf8'); } catch {}
+
+            // Parse summary lines from dbt output
+            const summaryRegex = /Completed with \d+ error|Done\. PASS=\d+|ERROR=\d+|WARN=\d+|SKIP=\d+/g;
+            const runSummary  = (runOutput.match(summaryRegex)  || []).join(' | ') || 'See logs';
+            const testSummary = (testOutput.match(summaryRegex) || []).join(' | ') || 'See logs';
+
+            const runStatus  = '${{ steps.dbt-run.outputs.exit_code }}'  === '0' ? '✅' : '❌';
+            const testStatus = '${{ steps.dbt-test.outputs.exit_code }}' === '0' ? '✅' : '❌';
+
+            const body = `## dbt CI Results
+
+            | Step | Status | Summary |
+            |------|--------|---------|
+            | \`dbt run\`  | ${runStatus}  | ${runSummary}  |
+            | \`dbt test\` | ${testStatus} | ${testSummary} |
+
+            **Slim CI select:** \`${{ steps.select.outputs.select || 'all models' }}\`
+
+            <details>
+            <summary>📊 dbt run output</summary>
+
+            \`\`\`
+            ${runOutput.slice(-3000)}
+            \`\`\`
+
+            </details>
+
+            <details>
+            <summary>🧪 dbt test output</summary>
+
+            \`\`\`
+            ${testOutput.slice(-3000)}
+            \`\`\`
+
+            </details>
+
+            > [Full run logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.body.includes('dbt CI Results') && c.user.type === 'Bot');
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body,
+              });
+            }
+
+      - name: Fail if dbt run or dbt test failed
+        run: |
+          RUN_EXIT="${{ steps.dbt-run.outputs.exit_code }}"
+          TEST_EXIT="${{ steps.dbt-test.outputs.exit_code }}"
+          if [ "$RUN_EXIT" != "0" ] || [ "$TEST_EXIT" != "0" ]; then
+            echo "dbt CI failed: run=$RUN_EXIT test=$TEST_EXIT"
+            exit 1
+          fi
+          echo "All dbt checks passed."
+
+  # ===========================================================================
+  # JOB 4 — UPLOAD PRODUCTION MANIFEST
+  # After successful merge to main, upload manifest.json as the new production
+  # baseline. This enables slim CI on subsequent PRs.
+  # ===========================================================================
+  upload-production-manifest:
+    name: "Upload Production Manifest"
+    runs-on: ubuntu-latest
+    needs: [dbt-test]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    timeout-minutes: 5
+
+    steps:
+      - name: Download latest dbt artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dbt-artifacts-pr-${{ github.run_id }}
+          path: dbt-artifacts
+
+      - name: Upload as production manifest baseline
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-manifest-production
+          path: dbt-artifacts/manifest.json
+          retention-days: 90  # Retain 90 days to support long-running feature branches
+
+      - name: Generate dbt docs
+        run: |
+          echo "Triggering dbt docs generation..."
+          # In a real setup, this would run dbt docs generate and publish to
+          # an internal documentation host (e.g., S3 static site, Confluence)
+
+      - name: Notify Slack — main dbt CI result
+        if: always()
+        run: |
+          STATUS="${{ needs.dbt-test.result }}"
+          COLOR="good"
+          if [ "$STATUS" != "success" ]; then COLOR="danger"; fi
+          curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-type: application/json' \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"$COLOR\",
+                \"title\": \"dbt CI — Main Branch — $STATUS\",
+                \"fields\": [
+                  {\"title\": \"Commit\", \"value\": \"${{ github.sha }}\", \"short\": true},
+                  {\"title\": \"Actor\",  \"value\": \"${{ github.actor }}\", \"short\": true}
+                ]
+              }]
+            }"

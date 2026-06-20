@@ -1,0 +1,115 @@
+---
+# =============================================================================
+# roles/mysql/tasks/main.yml
+# MySQL Role — Install, configure, and create DX NetOps databases.
+# =============================================================================
+
+- name: Install MySQL 8.0 repo (RHEL/CentOS)
+  ansible.builtin.yum:
+    name: "https://dev.mysql.com/get/mysql80-community-release-el{{ ansible_distribution_major_version }}-1.noarch.rpm"
+    state: present
+  when: ansible_os_family == "RedHat"
+
+- name: Install MySQL Server
+  ansible.builtin.package:
+    name:
+      - mysql-server
+      - mysql-client
+      - python3-PyMySQL    # Required for community.mysql modules
+    state: present
+
+- name: Deploy my.cnf configuration
+  ansible.builtin.template:
+    src: my.cnf.j2
+    dest: /etc/mysql/conf.d/dx-netops.cnf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart MySQL
+
+- name: Ensure MySQL is started and enabled
+  ansible.builtin.service:
+    name: mysql
+    state: started
+    enabled: true
+
+- name: Wait for MySQL to be ready
+  community.mysql.mysql_info:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+  register: mysql_info
+  until: mysql_info is succeeded
+  retries: 10
+  delay: 5
+
+- name: Remove anonymous users
+  community.mysql.mysql_user:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+    name: ''
+    host_all: true
+    state: absent
+
+- name: Remove test database
+  community.mysql.mysql_db:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+    name: test
+    state: absent
+
+- name: Create DX NetOps databases
+  community.mysql.mysql_db:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+    name: "{{ item }}"
+    encoding: utf8mb4
+    collation: utf8mb4_unicode_ci
+    state: present
+  loop:
+    - srmdb
+    - event_manager
+
+- name: Create SRMDB application user
+  community.mysql.mysql_user:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+    name: srmdb_admin
+    password: "{{ vault_srmdb_password }}"
+    host: "{{ item }}"
+    priv: "srmdb.*:ALL"
+    state: present
+  loop:
+    - localhost
+    - "%"
+  no_log: true
+
+- name: Create Event Manager application user
+  community.mysql.mysql_user:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+    name: event_manager_app
+    password: "{{ vault_event_manager_password }}"
+    host: "{{ item }}"
+    priv: "event_manager.*:ALL"
+    state: present
+  loop:
+    - localhost
+    - "%"
+  no_log: true
+
+- name: Create read-only reporting user
+  community.mysql.mysql_user:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+    name: srmdb_readonly
+    password: "{{ vault_srmdb_readonly_password }}"
+    host: "%"
+    priv: "srmdb.*:SELECT"
+    state: present
+  no_log: true
+
+- name: Flush privileges
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ vault_mysql_root_password }}"
+    query: FLUSH PRIVILEGES

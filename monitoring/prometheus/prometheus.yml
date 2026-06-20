@@ -1,0 +1,67 @@
+# =============================================================================
+# monitoring/prometheus/prometheus.yml
+# Prometheus configuration for DX NetOps database monitoring
+# =============================================================================
+
+global:
+  scrape_interval:     15s
+  evaluation_interval: 15s
+  scrape_timeout:      10s
+  external_labels:
+    cluster: 'dx-netops'
+    environment: 'local'
+
+# Alertmanager configuration
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
+          # - alertmanager:9093
+
+# Load alert rules
+rule_files:
+  - "alerts/mysql-alerts.yml"
+  - "alerts/postgres-alerts.yml"
+
+scrape_configs:
+  # ── Prometheus self-monitoring ─────────────────────────────────────────────
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # ── MySQL Exporter ─────────────────────────────────────────────────────────
+  - job_name: 'mysql'
+    static_configs:
+      - targets: ['mysql-exporter:9104']
+        labels:
+          db_type: 'mysql'
+          component: 'srmdb'
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+
+  # ── PostgreSQL Exporter ────────────────────────────────────────────────────
+  - job_name: 'postgresql'
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+        labels:
+          db_type: 'postgresql'
+          component: 'portal'
+
+  # ── Node Exporter (host metrics) ───────────────────────────────────────────
+  - job_name: 'node'
+    static_configs:
+      - targets:
+          - 'node-exporter:9100'
+        labels:
+          db_type: 'host'
+
+  # ── Production targets (use file_sd_configs in real deployments) ───────────
+  # - job_name: 'mysql-prod'
+  #   file_sd_configs:
+  #     - files:
+  #         - 'targets/mysql-*.yml'
+  #   relabel_configs:
+  #     - source_labels: [__address__]
+  #       regex: '(.*):.*'
+  #       target_label: host

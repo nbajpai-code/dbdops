@@ -1,0 +1,7 @@
+---
+vertica_version: "23.4.0"
+vertica_db_name: netops_flow
+vertica_data_dir: /vertica/data
+vertica_catalog_dir: /vertica/catalog
+vertica_ksafe: 1
+vertica_port: 5433

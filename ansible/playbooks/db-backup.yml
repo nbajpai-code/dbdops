@@ -1,0 +1,149 @@
+---
+# =============================================================================
+# playbooks/db-backup.yml
+# DX NetOps Database Backup Playbook
+# Backs up MySQL (SRMDB + Event Manager) and PostgreSQL (Portal).
+# Usage: ansible-playbook playbooks/db-backup.yml -i inventory/prod.ini --ask-vault-pass
+# =============================================================================
+
+- name: Backup MySQL Databases
+  hosts: mysql_primary
+  become: true
+  vars_files:
+    - "{{ inventory_dir }}/group_vars/mysql_servers/vault.yml"
+  vars:
+    backup_dir: /var/backups/mysql
+    backup_date: "{{ ansible_date_time.date }}"
+    backup_time: "{{ ansible_date_time.time | replace(':', '') }}"
+    backup_prefix: "{{ backup_date }}_{{ backup_time }}"
+    s3_bucket: "{{ lookup('env', 'BACKUP_S3_BUCKET') | default('netops-db-backups') }}"
+    retain_days: 7
+
+  tasks:
+    - name: Ensure backup directory exists
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: mysql
+        group: mysql
+        mode: '0750'
+
+    - name: Backup SRMDB
+      ansible.builtin.shell: |
+        mysqldump \
+          -u root -p'{{ vault_mysql_root_password }}' \
+          --single-transaction \
+          --quick \
+          --lock-tables=false \
+          --hex-blob \
+          --routines \
+          --triggers \
+          --events \
+          srmdb | gzip -9 > {{ backup_dir }}/{{ backup_prefix }}_srmdb.sql.gz
+      args:
+        creates: "{{ backup_dir }}/{{ backup_prefix }}_srmdb.sql.gz"
+      no_log: true  # Hide password from logs
+
+    - name: Backup Event Manager DB
+      ansible.builtin.shell: |
+        mysqldump \
+          -u root -p'{{ vault_mysql_root_password }}' \
+          --single-transaction --quick --lock-tables=false \
+          --routines --triggers \
+          event_manager | gzip -9 > {{ backup_dir }}/{{ backup_prefix }}_event_manager.sql.gz
+      no_log: true
+
+    - name: Verify backup files exist and have size
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: backup_stat
+      loop:
+        - "{{ backup_dir }}/{{ backup_prefix }}_srmdb.sql.gz"
+        - "{{ backup_dir }}/{{ backup_prefix }}_event_manager.sql.gz"
+
+    - name: Assert backups are non-empty
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.size > 1024
+        fail_msg: "Backup {{ item.item }} is missing or empty!"
+      loop: "{{ backup_stat.results }}"
+
+    - name: Upload SRMDB backup to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "mysql/srmdb/{{ backup_prefix }}_srmdb.sql.gz"
+        src: "{{ backup_dir }}/{{ backup_prefix }}_srmdb.sql.gz"
+        mode: put
+        encrypt: true
+      when: s3_bucket != ''
+
+    - name: Upload Event Manager backup to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "mysql/event_manager/{{ backup_prefix }}_event_manager.sql.gz"
+        src: "{{ backup_dir }}/{{ backup_prefix }}_event_manager.sql.gz"
+        mode: put
+        encrypt: true
+      when: s3_bucket != ''
+
+    - name: Remove backups older than {{ retain_days }} days
+      ansible.builtin.find:
+        paths: "{{ backup_dir }}"
+        age: "{{ retain_days }}d"
+        patterns: "*.sql.gz"
+      register: old_backups
+
+    - name: Delete old backups
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ old_backups.files }}"
+
+    - name: Print backup summary
+      ansible.builtin.debug:
+        msg: "✅ MySQL backup complete: {{ backup_prefix }}_*.sql.gz uploaded to s3://{{ s3_bucket }}/mysql/"
+
+- name: Backup PostgreSQL Portal
+  hosts: postgres_primary
+  become: true
+  become_user: postgres
+  vars_files:
+    - "{{ inventory_dir }}/group_vars/postgres_servers/vault.yml"
+  vars:
+    backup_dir: /var/backups/postgresql
+    backup_date: "{{ ansible_date_time.date }}"
+    backup_time: "{{ ansible_date_time.time | replace(':', '') }}"
+    backup_prefix: "{{ backup_date }}_{{ backup_time }}"
+    s3_bucket: "{{ lookup('env', 'BACKUP_S3_BUCKET') | default('netops-db-backups') }}"
+
+  tasks:
+    - name: Ensure backup directory exists
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: postgres
+        mode: '0750'
+
+    - name: Backup Portal database (custom format)
+      ansible.builtin.shell: |
+        pg_dump \
+          --format=custom \
+          --compress=9 \
+          --no-password \
+          portal > {{ backup_dir }}/{{ backup_prefix }}_portal.pgdump
+      environment:
+        PGPASSWORD: "{{ vault_postgres_admin_password }}"
+
+    - name: Upload to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "postgresql/portal/{{ backup_prefix }}_portal.pgdump"
+        src: "{{ backup_dir }}/{{ backup_prefix }}_portal.pgdump"
+        mode: put
+        encrypt: true
+      when: s3_bucket != ''
+
+    - name: Print backup summary
+      ansible.builtin.debug:
+        msg: "✅ PostgreSQL backup complete: s3://{{ s3_bucket }}/postgresql/portal/{{ backup_prefix }}_portal.pgdump"

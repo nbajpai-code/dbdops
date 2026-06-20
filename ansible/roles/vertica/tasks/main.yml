@@ -1,0 +1,48 @@
+---
+# roles/vertica/tasks/main.yml — Vertica prerequisites and setup
+- name: Disable THP (Transparent Huge Pages) — required by Vertica
+  ansible.builtin.shell: |
+    echo never > /sys/kernel/mm/transparent_hugepage/enabled
+    echo never > /sys/kernel/mm/transparent_hugepage/defrag
+  changed_when: false
+
+- name: Install Vertica dependencies
+  ansible.builtin.package:
+    name:
+      - gdb
+      - mcelog
+      - sysstat
+      - ntp
+    state: present
+
+- name: Create dbadmin group
+  ansible.builtin.group:
+    name: verticadba
+    state: present
+
+- name: Create dbadmin user
+  ansible.builtin.user:
+    name: dbadmin
+    group: verticadba
+    home: /home/dbadmin
+    shell: /bin/bash
+    state: present
+
+- name: Set dbadmin SSH authorized keys
+  ansible.posix.authorized_key:
+    user: dbadmin
+    key: "{{ lookup('file', playbook_dir + '/../files/dbadmin_id_rsa.pub') }}"
+    state: present
+  ignore_errors: true  # Key file may not exist in all environments
+
+- name: Create Vertica data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: dbadmin
+    group: verticadba
+    mode: '0755'
+  loop:
+    - "{{ vertica_data_dir }}"
+    - "{{ vertica_catalog_dir }}"
+    - /var/log/vertica

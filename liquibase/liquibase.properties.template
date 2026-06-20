@@ -1,0 +1,167 @@
+## ============================================================
+## Liquibase Properties Template — Broadcom DX NetOps
+## ============================================================
+## Copy this file to the appropriate environment-specific file:
+##   liquibase-mysql.properties      (MySQL SRMDB / Event Manager)
+##   liquibase-postgres.properties   (PostgreSQL Portal / IAM)
+##   liquibase-vertica.properties    (Vertica Flow / Metrics)
+##
+## Then replace all ${PLACEHOLDER} values with real values
+## for your target environment.
+##
+## Usage:
+##   liquibase --defaults-file=liquibase-mysql.properties update
+##
+## WARNING: Never commit plain-text passwords to source control.
+## Use environment variable substitution or Vault integration:
+##   password: ${SRMDB_DB_PASSWORD}
+## ============================================================
+
+## ------------------------------------------------------------
+## CHANGELOG FILE LOCATION
+## Path to the master changelog (relative to this file, or absolute)
+## The master changelog includes all sub-changelogs via <include>
+## ------------------------------------------------------------
+changeLogFile=changelog/db.changelog-master.xml
+
+## ------------------------------------------------------------
+## DATABASE CONNECTION
+## Replace with your target database JDBC URL.
+##
+## MySQL:      jdbc:mysql://hostname:3306/srmdb
+## PostgreSQL: jdbc:postgresql://hostname:5432/netops_portal
+## Vertica:    jdbc:vertica://hostname:5433/netops_vdb
+## H2 (local): jdbc:h2:~/liquibase_test;DB_CLOSE_DELAY=-1
+## ------------------------------------------------------------
+url=${DB_JDBC_URL}
+username=${DB_USERNAME}
+password=${DB_PASSWORD}
+
+## ------------------------------------------------------------
+## JDBC DRIVER CLASS
+## Uncomment and set for your target database.
+## The JAR must be in the lib/ directory.
+##
+## MySQL:      com.mysql.cj.jdbc.Driver
+## PostgreSQL: org.postgresql.Driver
+## Vertica:    com.vertica.jdbc.Driver
+## ------------------------------------------------------------
+# driver=com.mysql.cj.jdbc.Driver
+# driver=org.postgresql.Driver
+# driver=com.vertica.jdbc.Driver
+
+## ------------------------------------------------------------
+## SCHEMA CONFIGURATION
+## defaultSchemaName: Liquibase will prepend this schema to
+##   all unqualified object references in changelogs.
+## liquibaseSchemaName: Schema where DATABASECHANGELOG and
+##   DATABASECHANGELOGLOCK tables are stored.
+##   Defaults to defaultSchemaName if not set.
+## ------------------------------------------------------------
+defaultSchemaName=${DB_SCHEMA}
+
+## Separate Liquibase tracking tables into a dedicated schema
+## Recommended for Vertica (avoid polluting analytics schemas)
+# liquibaseSchemaName=liquibase_tracking
+
+## ------------------------------------------------------------
+## LIQUIBASE TRACKING TABLES
+## Custom names for the Liquibase control tables.
+## Useful if you have multiple Liquibase deployments targeting
+## the same schema.
+## ------------------------------------------------------------
+# databaseChangeLogTableName=DATABASECHANGELOG
+# databaseChangeLogLockTableName=DATABASECHANGELOGLOCK
+
+## ------------------------------------------------------------
+## CONTEXT FILTERING
+## Apply only changesets matching these contexts.
+## Comma-separated list. Supports complex expressions.
+##
+## Examples:
+##   contexts=dev
+##   contexts=prod,seed
+##   contexts=prod AND NOT experimental
+## ------------------------------------------------------------
+# contexts=dev
+
+## ------------------------------------------------------------
+## LABEL FILTERING
+## Apply only changesets matching these labels.
+## ------------------------------------------------------------
+# labels=release-24.2
+
+## ------------------------------------------------------------
+## OUTPUT FORMAT AND LOGGING
+## logLevel: SEVERE, WARNING, INFO, FINE, FINER, FINEST (DEBUG)
+## log-file: Redirect Liquibase output to a file
+## ------------------------------------------------------------
+logLevel=INFO
+# log-file=/var/log/liquibase/dx-netops-migration.log
+
+## ------------------------------------------------------------
+## SQL OUTPUT
+## outputFile: Write generated SQL to this file (for updateSQL)
+## outputDefaultSchema: Include schema name in output SQL
+## ------------------------------------------------------------
+# outputFile=migration-preview.sql
+outputDefaultSchema=true
+outputDefaultCatalog=false
+
+## ------------------------------------------------------------
+## PERFORMANCE TUNING
+## For large changesets (e.g., Vertica with millions of rows),
+## increase the query timeout.
+## ------------------------------------------------------------
+# liquibase.hub.timeout=600000
+
+## ------------------------------------------------------------
+## ROLLBACK CONFIGURATION
+## tagOnStart: Create a rollback tag before every update run.
+## Example: every run is tagged with a timestamp so you can
+##   rollback to "before this run" with:
+##   liquibase rollback <tag>
+## ------------------------------------------------------------
+# liquibase.generateChangeSetCreatedValues=true
+
+## ------------------------------------------------------------
+## CLASSPATH
+## Additional JARs to include. Place JDBC drivers here.
+## Separate multiple entries with : (Linux/Mac) or ; (Windows)
+## ------------------------------------------------------------
+classpath=lib/mysql-connector-j-8.0.33.jar:lib/postgresql-42.6.0.jar:lib/vertica-jdbc-23.4.0-0.jar
+
+## ------------------------------------------------------------
+## LIQUIBASE PRO / HUB (optional)
+## Uncomment if using Liquibase Pro or Liquibase Hub for
+## governance, deployment tracking, and drift detection.
+## ------------------------------------------------------------
+# liquibase.hub.apiKey=${LIQUIBASE_HUB_API_KEY}
+# liquibase.hub.mode=all
+# liquibase.hub.url=https://hub.liquibase.com
+
+## liquibase.pro.licenseKey=${LIQUIBASE_PRO_LICENSE_KEY}
+
+## ------------------------------------------------------------
+## DIFF / GENERATE CHANGELOG OPTIONS
+## Used with: liquibase diff, liquibase generateChangeLog
+## ------------------------------------------------------------
+# referenceUrl=jdbc:mysql://prod-mysql:3306/srmdb
+# referenceUsername=${PROD_DB_USER}
+# referencePassword=${PROD_DB_PASS}
+# referenceDefaultSchemaName=srmdb
+
+## diffTypes=tables,columns,indexes,foreignkeys,views
+
+## ------------------------------------------------------------
+## MISCELLANEOUS SETTINGS
+## ------------------------------------------------------------
+
+## Skip validation checksum errors (USE WITH EXTREME CAUTION)
+## Only appropriate after deliberate changeset corrections.
+## Never set to true in production CI/CD pipelines.
+# liquibase.databaseChangeLogTableName=DATABASECHANGELOG
+# liquibase.allowInvalidChecksums=false
+
+## Always validate changelogs before executing
+# validateOnMigrate=true

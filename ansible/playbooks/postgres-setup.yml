@@ -1,0 +1,19 @@
+---
+# postgres-setup.yml — PostgreSQL Portal Setup Playbook
+- name: Setup PostgreSQL for DX NetOps Portal
+  hosts: postgres_servers
+  become: true
+  vars_files:
+    - "{{ inventory_dir }}/group_vars/postgres_servers/vault.yml"
+  roles:
+    - role: postgresql
+  post_tasks:
+    - name: Verify portal database exists
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: portal
+        state: present
+      check_mode: true
+    - name: Print summary
+      ansible.builtin.debug:
+        msg: "✅ PostgreSQL setup complete on {{ inventory_hostname }}"

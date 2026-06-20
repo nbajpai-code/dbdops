@@ -1,0 +1,80 @@
+# ============================================================
+# packages.yml — dbt Package Dependencies
+# ============================================================
+# dbt packages provide reusable macros, tests, and utilities
+# that extend the base dbt functionality.
+#
+# Install packages by running: dbt deps
+# Packages are installed to the ./dbt_packages/ directory.
+# Never commit ./dbt_packages/ to version control.
+# ============================================================
+
+packages:
+  # ----------------------------------------------------------
+  # dbt-utils — Essential utility macros
+  # Provides: surrogate_key, date_spine, union_relations,
+  #           get_column_values, pivot, unpivot, safe_divide,
+  #           star (SELECT * except specific columns),
+  #           generate_series, and many more.
+  # Docs: https://hub.getdbt.com/dbt-labs/dbt_utils/latest/
+  # ----------------------------------------------------------
+  - package: dbt-labs/dbt_utils
+    version: [">=1.1.0", "<2.0.0"]
+
+  # ----------------------------------------------------------
+  # dbt-expectations — Great Expectations-style data tests
+  # Provides rich data quality assertions beyond built-in tests:
+  #   - expect_column_values_to_be_between
+  #   - expect_column_mean_to_be_between
+  #   - expect_table_row_count_to_be_between
+  #   - expect_column_proportion_of_unique_values_to_be_between
+  #   - expect_column_values_to_match_regex
+  #   - expect_column_pair_values_to_be_equal
+  # Critical for validating:
+  #   - IP address formats in flow data
+  #   - Utilization % between 0-100
+  #   - MTTR values within plausible ranges
+  # Docs: https://hub.getdbt.com/calogica/dbt_expectations/latest/
+  # ----------------------------------------------------------
+  - package: calogica/dbt_expectations
+    version: [">=0.10.0", "<1.0.0"]
+
+  # ----------------------------------------------------------
+  # dbt-date — Date spine and date utility macros
+  # Provides: date_trunc, last_week, n_days_ago,
+  #           day_of_week, fiscal_year utilities.
+  # Used in DX NetOps for:
+  #   - Generating complete date spines for availability % calcs
+  #     (ensures days with no events still appear as 100% available)
+  #   - Fiscal quarter alignment for capacity planning reports
+  # Docs: https://hub.getdbt.com/calogica/dbt_date/latest/
+  # ----------------------------------------------------------
+  - package: calogica/dbt_date
+    version: [">=0.10.0", "<1.0.0"]
+
+  # ----------------------------------------------------------
+  # dbt-audit-helper — Model change validation
+  # Provides macros to compare old vs new model outputs during
+  # refactoring. Critical for safe mart schema migrations:
+  #   - compare_relations: row-level diff between two models
+  #   - compare_column_values: spot value changes per column
+  #   - compare_relation_columns: detect schema drift
+  # Used in DX NetOps CI/CD pipeline to validate mart changes
+  # before promoting to production.
+  # Docs: https://hub.getdbt.com/dbt-labs/audit_helper/latest/
+  # ----------------------------------------------------------
+  - package: dbt-labs/audit_helper
+    version: [">=0.9.0", "<1.0.0"]
+
+  # ----------------------------------------------------------
+  # dbt-codegen — Code generation utilities
+  # Generates boilerplate dbt YAML (sources, schema.yml)
+  # from live database schemas. Useful when:
+  #   - Onboarding a new SRMDB source table
+  #   - Generating model documentation stubs
+  # Run manually during development, not in CI:
+  #   dbt run-operation generate_source --args '{schema_name: srmdb}'
+  # Docs: https://hub.getdbt.com/dbt-labs/codegen/latest/
+  # ----------------------------------------------------------
+  - package: dbt-labs/codegen
+    version: [">=0.12.0", "<1.0.0"]

@@ -1,0 +1,227 @@
+# ============================================================
+# profiles.yml.template — DX NetOps dbt Profiles
+# ============================================================
+# INSTRUCTIONS:
+#   1. Copy this file to ~/.dbt/profiles.yml
+#   2. Replace all <PLACEHOLDER> values with real credentials
+#   3. Never commit the actual profiles.yml to version control
+#   4. Use environment variables for secrets in CI/CD pipelines
+#
+# Profile name must match 'profile' in dbt_project.yml:
+#   profile: 'dx_netops_analytics'
+#
+# Target environments:
+#   dev      → Local development, personal schema
+#   staging  → Shared staging environment, validates before prod
+#   prod     → Production DX NetOps databases (requires VPN)
+# ============================================================
+
+dx_netops_analytics:
+
+  # ============================================================
+  # OUTPUT: PostgreSQL (DX NetOps Portal DB)
+  # ============================================================
+  # Primary target for portal-related models and mart tables.
+  # PostgreSQL hosts the DX NetOps web portal, user management,
+  # report configurations, and containerized microservices.
+  # ============================================================
+  outputs:
+
+    # ----------------------------------------------------------
+    # Development Target — PostgreSQL
+    # Use for local model development and testing
+    # Points to developer's local or dev-cluster PostgreSQL
+    # ----------------------------------------------------------
+    dev:
+      type: postgres
+      host: "{{ env_var('NETOPS_PG_HOST', 'localhost') }}"
+      port: "{{ env_var('NETOPS_PG_PORT', '5432') | int }}"
+      user: "{{ env_var('NETOPS_PG_USER', 'dbt_dev_user') }}"
+      password: "{{ env_var('NETOPS_PG_PASSWORD') }}"
+      dbname: "{{ env_var('NETOPS_PG_DB', 'netops_portal_dev') }}"
+      schema: "dbt_{{ env_var('USER', 'developer') }}"   # Personal dev schema (e.g. dbt_jsmith)
+      threads: 4                                           # Parallel model execution
+      keepalives_idle: 0
+      connect_timeout: 30
+      search_path: "dbt_{{ env_var('USER', 'developer') }},public"
+      # SSL for even dev connections (DX NetOps security policy)
+      sslmode: prefer
+
+    # ----------------------------------------------------------
+    # Staging Target — PostgreSQL
+    # Shared staging environment; mirrors production schema
+    # Requires VPN access to dx-netops-staging cluster
+    # ----------------------------------------------------------
+    staging:
+      type: postgres
+      host: "{{ env_var('NETOPS_STAGING_PG_HOST', 'pg-staging.dx-netops.internal') }}"
+      port: 5432
+      user: "{{ env_var('NETOPS_STAGING_PG_USER', 'dbt_staging_user') }}"
+      password: "{{ env_var('NETOPS_STAGING_PG_PASSWORD') }}"
+      dbname: netops_portal_staging
+      schema: netops_staging
+      threads: 8
+      keepalives_idle: 0
+      connect_timeout: 30
+      sslmode: require
+      sslcert: "{{ env_var('NETOPS_PG_SSLCERT', '') }}"
+      sslkey: "{{ env_var('NETOPS_PG_SSLKEY', '') }}"
+      sslrootcert: "{{ env_var('NETOPS_PG_SSLROOTCERT', '/etc/ssl/certs/netops-ca.crt') }}"
+
+    # ----------------------------------------------------------
+    # Production Target — PostgreSQL
+    # Production DX NetOps portal database
+    # Restricted: only CI/CD pipeline should write here
+    # Requires approved change ticket (ServiceNow)
+    # ----------------------------------------------------------
+    prod:
+      type: postgres
+      host: "{{ env_var('NETOPS_PROD_PG_HOST') }}"         # Required — no default
+      port: 5432
+      user: "{{ env_var('NETOPS_PROD_PG_USER') }}"         # dbt_prod_user (read-only for tests)
+      password: "{{ env_var('NETOPS_PROD_PG_PASSWORD') }}" # Sourced from Vault/AWS Secrets Manager
+      dbname: netops_portal_prod
+      schema: netops_marts
+      threads: 16                                            # Higher parallelism for prod
+      keepalives_idle: 300
+      connect_timeout: 60
+      sslmode: verify-full
+      sslcert: "{{ env_var('NETOPS_PROD_PG_SSLCERT') }}"
+      sslkey: "{{ env_var('NETOPS_PROD_PG_SSLKEY') }}"
+      sslrootcert: "{{ env_var('NETOPS_PROD_PG_SSLROOTCERT') }}"
+
+  # Default target for local 'dbt run' without --target flag
+  target: dev
+
+
+# ============================================================
+# VERTICA PROFILE (Alternate — for Vertica-targeted models)
+# ============================================================
+# Used when running flow analytics models against Vertica.
+# Vertica is the primary store for:
+#   - dc_netflow_records (NetOps Flow ingested via Kafka)
+#   - dc_device_metrics (SNMP poll results, performance data)
+#   - Historical rollups for capacity planning
+#
+# Requires dbt-vertica adapter:
+#   pip install dbt-vertica
+# ============================================================
+
+dx_netops_vertica:
+  outputs:
+
+    dev:
+      type: vertica
+      host: "{{ env_var('NETOPS_VERTICA_HOST', 'vertica-dev.dx-netops.internal') }}"
+      port: 5433
+      username: "{{ env_var('NETOPS_VERTICA_USER', 'dbt_dev') }}"
+      password: "{{ env_var('NETOPS_VERTICA_PASSWORD') }}"
+      database: netops_analytics_dev
+      schema: "dbt_{{ env_var('USER', 'developer') }}"
+      threads: 4
+      # Vertica connection pooling — use built-in connection pool
+      connection_load_balance: true
+      # Vertica-specific: backup routing node for failover
+      backup_server_node: "{{ env_var('NETOPS_VERTICA_BACKUP_HOST', '') }}"
+      # SSL for Vertica
+      ssl: false
+      ssl_env_cafile: ""
+      ssl_env_certfile: ""
+      ssl_env_keyfile: ""
+
+    staging:
+      type: vertica
+      host: "{{ env_var('NETOPS_VERTICA_STAGING_HOST', 'vertica-staging.dx-netops.internal') }}"
+      port: 5433
+      username: "{{ env_var('NETOPS_VERTICA_STAGING_USER', 'dbt_staging') }}"
+      password: "{{ env_var('NETOPS_VERTICA_STAGING_PASSWORD') }}"
+      database: netops_analytics_staging
+      schema: netops_staging
+      threads: 8
+      connection_load_balance: true
+      ssl: true
+
+    prod:
+      type: vertica
+      host: "{{ env_var('NETOPS_VERTICA_PROD_HOST') }}"
+      port: 5433
+      username: "{{ env_var('NETOPS_VERTICA_PROD_USER') }}"
+      password: "{{ env_var('NETOPS_VERTICA_PROD_PASSWORD') }}"
+      database: netops_analytics
+      schema: netops_marts
+      threads: 24                   # Vertica scales well with higher thread counts
+      connection_load_balance: true
+      ssl: true
+
+  target: dev
+
+
+# ============================================================
+# MYSQL PROFILE (Alternate — for SRMDB staging models)
+# ============================================================
+# MySQL SRMDB is the legacy event management and configuration
+# database for DX NetOps. Staging models read directly from
+# SRMDB tables like nm_event_actions, nm_devices, nm_alarms.
+#
+# Requires dbt-mysql adapter:
+#   pip install dbt-mysql
+#
+# NOTE: MySQL staging models are views on top of raw SRMDB.
+# Do not run --full-refresh against MySQL production SRMDB.
+# ============================================================
+
+dx_netops_mysql:
+  outputs:
+
+    dev:
+      type: mysql
+      server: "{{ env_var('NETOPS_MYSQL_HOST', 'mysql-dev.dx-netops.internal') }}"
+      port: 3306
+      username: "{{ env_var('NETOPS_MYSQL_USER', 'dbt_readonly') }}"
+      password: "{{ env_var('NETOPS_MYSQL_PASSWORD') }}"
+      database: srmdb_dev
+      schema: dbt_staging_dev
+      threads: 4
+      # Use SSL for MySQL connections (required per security policy)
+      ssl_ca: "{{ env_var('NETOPS_MYSQL_SSL_CA', '/etc/mysql/certs/ca.pem') }}"
+      ssl_cert: "{{ env_var('NETOPS_MYSQL_SSL_CERT', '') }}"
+      ssl_key: "{{ env_var('NETOPS_MYSQL_SSL_KEY', '') }}"
+
+    prod:
+      type: mysql
+      server: "{{ env_var('NETOPS_MYSQL_PROD_HOST') }}"
+      port: 3306
+      username: "{{ env_var('NETOPS_MYSQL_PROD_USER') }}"
+      password: "{{ env_var('NETOPS_MYSQL_PROD_PASSWORD') }}"
+      database: srmdb
+      schema: dbt_staging
+      threads: 4
+      ssl_ca: "{{ env_var('NETOPS_MYSQL_PROD_SSL_CA') }}"
+
+  target: dev
+
+# ============================================================
+# Environment Variable Reference
+# ============================================================
+# Set these in your shell profile (~/.zshrc, ~/.bashrc) or
+# in CI/CD secrets (GitHub Actions, Jenkins, etc.):
+#
+# PostgreSQL:
+#   export NETOPS_PG_HOST=pg-dev.dx-netops.internal
+#   export NETOPS_PG_USER=dbt_dev_user
+#   export NETOPS_PG_PASSWORD=<from-vault>
+#   export NETOPS_PG_DB=netops_portal_dev
+#
+# Vertica:
+#   export NETOPS_VERTICA_HOST=vertica-dev.dx-netops.internal
+#   export NETOPS_VERTICA_USER=dbt_dev
+#   export NETOPS_VERTICA_PASSWORD=<from-vault>
+#
+# MySQL:
+#   export NETOPS_MYSQL_HOST=mysql-dev.dx-netops.internal
+#   export NETOPS_MYSQL_USER=dbt_readonly
+#   export NETOPS_MYSQL_PASSWORD=<from-vault>
+#
+# Use HashiCorp Vault for production secrets:
+#   export NETOPS_PROD_PG_PASSWORD=$(vault kv get -field=password secret/netops/prod/pg)
+# ============================================================

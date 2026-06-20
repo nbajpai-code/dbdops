@@ -1,0 +1,500 @@
+# =============================================================================
+# Terraform Database Provisioning — Broadcom DX NetOps DBDevOps
+# =============================================================================
+# This workflow automates infrastructure provisioning for DX NetOps databases
+# using Terraform. It manages:
+#   - RDS MySQL 8.0 instances (SRMDB, Event Manager DB)
+#   - RDS PostgreSQL 15 instances (Portal Services DB)
+#   - Parameter groups, option groups, security groups, subnet groups
+#   - Automated backup configurations, maintenance windows
+#   - CloudWatch alarms for database metrics
+#
+# Workflow behavior:
+#   - Pull Request  → terraform plan, post plan diff as PR comment
+#   - Push to main  → terraform apply (after approval for staging/prod)
+#   - Scheduled     → drift detection (plan with -detailed-exitcode)
+#   - Manual        → targeted apply/destroy for specific environments
+#
+# Directory layout expected:
+#   terraform/
+#     environments/
+#       dev/        → tfvars + backend config for dev
+#       staging/    → tfvars + backend config for staging
+#       prod/       → tfvars + backend config for production
+#     modules/
+#       rds-mysql/
+#       rds-postgres/
+#       parameter-group/
+#       security-group/
+#
+# Required GitHub Secrets:
+#   AWS_ACCESS_KEY_ID         - AWS access key (least-privilege, RDS-scoped)
+#   AWS_SECRET_ACCESS_KEY     - AWS secret key
+#   AWS_REGION                - AWS region (e.g., us-east-1)
+#   GH_TOKEN                  - GitHub token for PR comment posting
+#   SLACK_WEBHOOK_URL         - Slack notifications
+#   TF_API_TOKEN              - Terraform Cloud API token (if using TF Cloud)
+# =============================================================================
+
+name: Terraform DB Provisioning
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-db-provision.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-db-provision.yml'
+  schedule:
+    # Drift detection runs daily at 6:00 AM UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      operation:
+        description: 'Terraform operation'
+        required: true
+        default: 'plan'
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+      target:
+        description: 'Specific resource target (leave blank for full apply)'
+        required: false
+        type: string
+
+env:
+  TF_VERSION: 1.7.5
+  AWS_REGION: ${{ secrets.AWS_REGION || 'us-east-1' }}
+  SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false  # Never cancel in-flight Terraform runs
+
+jobs:
+
+  # ===========================================================================
+  # JOB 1 — TERRAFORM VALIDATE & FORMAT CHECK
+  # Runs on every PR. Validates HCL syntax and enforces terraform fmt.
+  # ===========================================================================
+  terraform-validate:
+    name: "Terraform Validate & Format"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform ${{ env.TF_VERSION }}
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Terraform Format Check
+        id: fmt
+        run: |
+          cd terraform
+          terraform fmt -check -recursive -diff
+        continue-on-error: true  # fmt issues are reported, not blocking (lint job blocks)
+
+      - name: Terraform Init (dev environment)
+        run: |
+          cd terraform/environments/dev
+          terraform init \
+            -backend-config="bucket=netops-tfstate-dev" \
+            -backend-config="key=databases/dev.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -input=false
+
+      - name: Terraform Validate
+        run: |
+          cd terraform/environments/dev
+          terraform validate -json | tee /tmp/tf-validate.json
+          cat /tmp/tf-validate.json | python3 -c "
+          import json, sys
+          result = json.load(sys.stdin)
+          if not result.get('valid', False):
+              for diag in result.get('diagnostics', []):
+                  print(f\"{diag['severity'].upper()}: {diag['summary']}\")
+                  if diag.get('detail'):
+                      print(f\"  {diag['detail']}\")
+              sys.exit(1)
+          print('Terraform validation passed.')
+          "
+
+      - name: Check for hardcoded passwords or secrets in Terraform files
+        # Security gate: no plaintext credentials should appear in Terraform code
+        run: |
+          echo "Scanning Terraform files for hardcoded secrets..."
+          FAILED=0
+          PATTERNS=(
+            "password\s*=\s*\"[^{]"
+            "secret\s*=\s*\"[^{]"
+            "api_key\s*=\s*\"[^{]"
+            "access_key\s*=\s*\"[^{]"
+          )
+          for PATTERN in "${PATTERNS[@]}"; do
+            if grep -rP "$PATTERN" terraform/ --include="*.tf" | grep -v "variables.tf" | grep -q .; then
+              echo "SECURITY: Potential hardcoded secret matching '$PATTERN'"
+              grep -rP "$PATTERN" terraform/ --include="*.tf" | grep -v "variables.tf"
+              FAILED=1
+            fi
+          done
+          if [ "$FAILED" -eq 1 ]; then
+            echo "Remove hardcoded credentials — use variables referencing Secrets Manager or SSM Parameter Store."
+            exit 1
+          fi
+          echo "No hardcoded secrets found."
+
+  # ===========================================================================
+  # JOB 2 — TERRAFORM PLAN (DEV)
+  # Runs on PR. Generates a plan and posts the diff as a PR comment.
+  # ===========================================================================
+  plan-dev:
+    name: "Terraform Plan — Dev"
+    runs-on: ubuntu-latest
+    needs: [terraform-validate]
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 20
+    environment:
+      name: development
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Terraform Init — Dev
+        run: |
+          cd terraform/environments/dev
+          terraform init \
+            -backend-config="bucket=netops-tfstate-dev" \
+            -backend-config="key=databases/dev.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -input=false
+
+      - name: Terraform Plan — Dev
+        id: plan
+        run: |
+          cd terraform/environments/dev
+          terraform plan \
+            -var-file="dev.tfvars" \
+            -out=tfplan-dev \
+            -input=false \
+            -no-color 2>&1 | tee /tmp/plan-dev-output.txt
+          echo "exit_code=$?" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Post Terraform Plan as PR comment
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const planOutput = fs.readFileSync('/tmp/plan-dev-output.txt', 'utf8');
+            // Truncate if too long for GitHub comment (65536 char limit)
+            const maxLen = 60000;
+            const truncated = planOutput.length > maxLen
+              ? planOutput.substring(0, maxLen) + '\n\n... (truncated — see full output in Actions log)'
+              : planOutput;
+
+            const body = `## Terraform Plan — Dev Environment
+
+            <details>
+            <summary>📋 Click to expand Terraform plan diff</summary>
+
+            \`\`\`terraform
+            ${truncated}
+            \`\`\`
+
+            </details>
+
+            **Plan exit code:** \`${{ steps.plan.outputs.exit_code }}\`
+            - \`0\` = No changes
+            - \`1\` = Error
+            - \`2\` = Changes present (expected for new PRs)
+
+            > Generated by GitHub Actions run [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})`;
+
+            // Find existing plan comment and update, or create new one
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existingComment = comments.find(c =>
+              c.body.includes('Terraform Plan — Dev Environment') &&
+              c.user.type === 'Bot'
+            );
+            if (existingComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existingComment.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body,
+              });
+            }
+
+      - name: Upload Terraform plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-dev
+          path: terraform/environments/dev/tfplan-dev
+          retention-days: 7
+
+  # ===========================================================================
+  # JOB 3 — TERRAFORM APPLY (DEV)
+  # Runs on push to main. Applies the Terraform plan to dev environment.
+  # ===========================================================================
+  apply-dev:
+    name: "Terraform Apply — Dev"
+    runs-on: ubuntu-latest
+    needs: [terraform-validate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    timeout-minutes: 45
+    environment:
+      name: development
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Terraform Init — Dev
+        run: |
+          cd terraform/environments/dev
+          terraform init \
+            -backend-config="bucket=netops-tfstate-dev" \
+            -backend-config="key=databases/dev.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -input=false
+
+      - name: Terraform Apply — Dev
+        run: |
+          cd terraform/environments/dev
+          TARGET_FLAG=""
+          if [ -n "${{ github.event.inputs.target }}" ]; then
+            TARGET_FLAG="-target=${{ github.event.inputs.target }}"
+          fi
+          terraform apply \
+            -var-file="dev.tfvars" \
+            -auto-approve \
+            -input=false \
+            $TARGET_FLAG
+          echo "Dev apply complete."
+
+      - name: Capture Terraform outputs
+        id: tf-output
+        run: |
+          cd terraform/environments/dev
+          terraform output -json > /tmp/tf-outputs-dev.json
+          cat /tmp/tf-outputs-dev.json
+
+      - name: Upload Terraform outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: tf-outputs-dev
+          path: /tmp/tf-outputs-dev.json
+          retention-days: 14
+
+  # ===========================================================================
+  # JOB 4 — TERRAFORM APPLY (STAGING)
+  # Manual approval required (staging environment protection).
+  # ===========================================================================
+  apply-staging:
+    name: "Terraform Apply — Staging"
+    runs-on: ubuntu-latest
+    needs: [apply-dev]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    timeout-minutes: 60
+    environment:
+      name: staging
+      url: https://netops-staging.internal/infra-status
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Terraform Init — Staging
+        run: |
+          cd terraform/environments/staging
+          terraform init \
+            -backend-config="bucket=netops-tfstate-staging" \
+            -backend-config="key=databases/staging.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -input=false
+
+      - name: Terraform Plan — Staging (pre-apply review)
+        run: |
+          cd terraform/environments/staging
+          terraform plan \
+            -var-file="staging.tfvars" \
+            -out=tfplan-staging \
+            -input=false \
+            -no-color
+
+      - name: Terraform Apply — Staging
+        run: |
+          cd terraform/environments/staging
+          terraform apply \
+            -var-file="staging.tfvars" \
+            -auto-approve \
+            -input=false
+          echo "Staging apply complete."
+
+      - name: Notify Slack — staging apply result
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          COLOR="good"
+          if [ "$STATUS" != "success" ]; then COLOR="danger"; fi
+          curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-type: application/json' \
+            --data "{\"attachments\":[{\"color\":\"$COLOR\",\"title\":\"Terraform Staging Apply — $STATUS\",\"text\":\"Commit: ${{ github.sha }}\"}]}"
+
+  # ===========================================================================
+  # JOB 5 — DRIFT DETECTION
+  # Runs on schedule (daily). Detects manual changes to production infrastructure.
+  # Exit code 2 from terraform plan means drift exists — sends alert.
+  # ===========================================================================
+  drift-detection:
+    name: "Drift Detection (All Envs)"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, staging, prod]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Terraform Init — ${{ matrix.environment }}
+        run: |
+          ENV="${{ matrix.environment }}"
+          cd "terraform/environments/$ENV"
+          terraform init \
+            -backend-config="bucket=netops-tfstate-${ENV}" \
+            -backend-config="key=databases/${ENV}.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -input=false
+
+      - name: Terraform Plan — ${{ matrix.environment }} (drift detection)
+        id: drift
+        run: |
+          ENV="${{ matrix.environment }}"
+          cd "terraform/environments/$ENV"
+          # -detailed-exitcode: exit 0=no changes, 1=error, 2=changes (drift)
+          terraform plan \
+            -var-file="${ENV}.tfvars" \
+            -detailed-exitcode \
+            -input=false \
+            -no-color 2>&1 | tee /tmp/drift-${ENV}.txt
+          EXIT_CODE=$?
+          echo "exit_code=$EXIT_CODE" >> $GITHUB_OUTPUT
+          if [ "$EXIT_CODE" -eq 2 ]; then
+            echo "DRIFT DETECTED in $ENV environment!"
+          elif [ "$EXIT_CODE" -eq 0 ]; then
+            echo "No drift detected in $ENV — infrastructure matches desired state."
+          fi
+        continue-on-error: true
+
+      - name: Alert on drift detected
+        if: steps.drift.outputs.exit_code == '2'
+        run: |
+          ENV="${{ matrix.environment }}"
+          DRIFT_DETAILS=$(head -100 /tmp/drift-${ENV}.txt)
+          curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-type: application/json' \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"warning\",
+                \"title\": \"Infrastructure Drift Detected — $ENV\",
+                \"text\": \"Terraform plan detected changes in the $ENV database infrastructure.\\nThis may indicate manual changes made outside of GitOps workflow.\\n\\nRun: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\",
+                \"footer\": \"DX NetOps DBDevOps Drift Detection\"
+              }]
+            }"
+          echo "Drift alert sent to Slack."
+          exit 1  # Fail the job to surface the drift in GitHub UI

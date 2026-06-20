@@ -1,0 +1,244 @@
+# ============================================================
+# dbt_project.yml — DX NetOps Analytics
+# ============================================================
+# This is the main dbt project configuration for the Broadcom
+# DX NetOps analytics layer. It transforms raw operational data
+# from MySQL (SRMDB), Vertica (NetFlow/metrics), and PostgreSQL
+# (portal) into clean, tested analytical models.
+#
+# Materialization strategy:
+#   staging      → view        (lightweight, always fresh)
+#   intermediate → ephemeral   (CTE, avoids redundant storage)
+#   marts        → table       (fast reads for dashboards)
+# ============================================================
+
+name: 'dx_netops_analytics'
+version: '1.0.0'
+config-version: 2
+
+# The profile that dbt uses for this project.
+# Corresponds to the profile name in ~/.dbt/profiles.yml
+profile: 'dx_netops_analytics'
+
+# ============================================================
+# Directory Paths
+# ============================================================
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# ============================================================
+# Model Configurations
+# ============================================================
+models:
+  dx_netops_analytics:
+
+    # ----------------------------------------------------------
+    # STAGING LAYER
+    # Source: MySQL SRMDB, Vertica, PostgreSQL portal
+    # Strategy: Views — always reflect current source data
+    # Schema: netops_staging (isolated from production schemas)
+    # Tags: staging — used for selective runs and CI targeting
+    # ----------------------------------------------------------
+    staging:
+      +materialized: view
+      +schema: staging
+      +tags:
+        - staging
+        - daily
+      +docs:
+        show: true
+
+      # Staging models from MySQL SRMDB (event management, NMS)
+      mysql:
+        +tags:
+          - staging
+          - mysql
+          - srmdb
+        +meta:
+          source_system: "mysql_srmdb"
+          owner: "db-team"
+
+      # Staging models from Vertica (NetFlow, device metrics)
+      vertica:
+        +tags:
+          - staging
+          - vertica
+          - netflow
+        +meta:
+          source_system: "vertica_netops"
+          owner: "db-team"
+
+      # Staging models from PostgreSQL (portal, user config)
+      postgresql:
+        +tags:
+          - staging
+          - postgresql
+          - portal
+        +meta:
+          source_system: "postgresql_portal"
+          owner: "db-team"
+
+    # ----------------------------------------------------------
+    # INTERMEDIATE LAYER
+    # Business logic, cross-source joins, aggregations
+    # Strategy: Ephemeral — compiled as CTEs into downstream models
+    # No physical objects created; reduces storage in Vertica
+    # Tags: intermediate — excluded from CI partial runs
+    # ----------------------------------------------------------
+    intermediate:
+      +materialized: ephemeral
+      +tags:
+        - intermediate
+      +docs:
+        show: true
+
+    # ----------------------------------------------------------
+    # MARTS LAYER
+    # Final consumer-facing analytical models
+    # Strategy: Table — pre-computed for Grafana/BI query speed
+    # Schema: netops_marts (separate from raw schemas)
+    # Full-refresh: run weekly to recalculate all historical data
+    # Tags: marts — targeted by production cron schedule
+    # ----------------------------------------------------------
+    marts:
+      +materialized: table
+      +schema: marts
+      +tags:
+        - marts
+        - production
+      +docs:
+        show: true
+      +post-hook:
+        # Log mart refresh time to audit table after each run
+        - "INSERT INTO netops_marts.dbt_run_log (model_name, run_at, row_count)
+           SELECT '{{ this.name }}', CURRENT_TIMESTAMP, COUNT(*) FROM {{ this }}"
+
+      # Network performance domain (high priority, 5-min refresh)
+      network:
+        +tags:
+          - marts
+          - network
+          - high-frequency
+        +meta:
+          refresh_interval: "5 minutes"
+          owner: "network-ops"
+          dashboard: "grafana-network-perf"
+
+      # Event analytics domain (15-min refresh)
+      events:
+        +tags:
+          - marts
+          - events
+          - medium-frequency
+        +meta:
+          refresh_interval: "15 minutes"
+          owner: "noc-team"
+          dashboard: "grafana-event-analytics"
+
+# ============================================================
+# Seed Configurations
+# ============================================================
+# Seeds are static reference data loaded from CSV files.
+# Examples: severity mappings, device type lookups, SLA tiers
+seeds:
+  dx_netops_analytics:
+    +schema: reference
+    +tags:
+      - seed
+      - reference_data
+
+    severity_map:
+      +column_types:
+        severity_code: varchar(10)
+        severity_label: varchar(50)
+        priority_order: integer
+
+    device_type_lookup:
+      +column_types:
+        device_type_id: integer
+        device_type_name: varchar(100)
+        vendor: varchar(100)
+
+# ============================================================
+# Snapshot Configurations
+# ============================================================
+# Snapshots track slowly changing dimensions (SCD Type 2).
+# Used for: device config changes, network topology changes,
+# user role assignments in the portal.
+snapshots:
+  dx_netops_analytics:
+    +target_schema: snapshots
+    +strategy: timestamp
+    +updated_at: updated_at
+    +tags:
+      - snapshot
+      - scd2
+
+# ============================================================
+# Test Configurations
+# ============================================================
+tests:
+  dx_netops_analytics:
+    # Fail the run if any tests fail (strict mode for production)
+    +severity: error
+    # Store test results in a dedicated schema for audit
+    +store_failures: true
+    +schema: test_failures
+    +tags:
+      - test
+
+# ============================================================
+# Variable Definitions
+# ============================================================
+# Variables can be overridden at runtime:
+#   dbt run --vars '{"event_lookback_days": 30}'
+vars:
+  # How many days of event history to include in staging models
+  # Reduces query time on very large SRMDB event tables
+  event_lookback_days: 7
+
+  # Minimum flow volume threshold (packets) — filters noise
+  min_flow_packets: 10
+
+  # UTC offset for local time display in marts
+  # DX NetOps deployments often span multiple timezones
+  local_tz_offset: 0
+
+  # NetOps product version (used in metadata columns)
+  netops_version: "23.4"
+
+  # Flow data retention in Vertica (days)
+  # Aligns with Vertica partition pruning strategy
+  flow_retention_days: 90
+
+  # Enable/disable debug logging in macros
+  debug_mode: false
+
+# ============================================================
+# Query Tags (for database-level query identification)
+# ============================================================
+# Query tags appear in database process lists, making it easy
+# to identify dbt queries in MySQL slow query log, Vertica
+# system tables, and PostgreSQL pg_stat_activity.
+query-comment:
+  comment: "/* dbt={{ dbt_version }} model={{ model.name }} target={{ target.name }} app=dx_netops_analytics */"
+  append: true
+
+# ============================================================
+# On-Run Hooks
+# ============================================================
+# on-run-start: Executed before any models run
+# on-run-end: Executed after all models complete
+on-run-start:
+  - "{{ log('DX NetOps dbt run starting. Target: ' ~ target.name ~ ' | Schema: ' ~ target.schema, info=True) }}"
+
+on-run-end:
+  - "{{ log('DX NetOps dbt run complete. Models: ' ~ results | length ~ ' | Errors: ' ~ (results | selectattr('status', 'equalto', 'error') | list | length), info=True) }}"

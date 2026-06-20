@@ -1,0 +1,107 @@
+groups:
+  - name: mysql.alerts
+    rules:
+
+      # ── Availability ────────────────────────────────────────────────────────
+      - alert: MySQLDown
+        expr: mysql_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "MySQL is DOWN on {{ $labels.instance }}"
+          description: "MySQL exporter cannot reach MySQL on {{ $labels.instance }} for more than 1 minute."
+          runbook: "https://github.com/nbajpai-code/dbdops/blob/main/docs/disaster-recovery.md#mysql-srmdb--disaster-recovery"
+
+      # ── Connections ─────────────────────────────────────────────────────────
+      - alert: MySQLHighConnectionUsage
+        expr: >
+          mysql_global_status_threads_connected
+          / mysql_global_variables_max_connections * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "MySQL connection usage > 80% on {{ $labels.instance }}"
+          description: >
+            MySQL connection usage is {{ $value | humanize }}% on {{ $labels.instance }}.
+            Current: {{ mysql_global_status_threads_connected }} /
+            Max: {{ mysql_global_variables_max_connections }}.
+
+      - alert: MySQLConnectionUsageCritical
+        expr: >
+          mysql_global_status_threads_connected
+          / mysql_global_variables_max_connections * 100 > 95
+        for: 2m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "MySQL connection exhaustion imminent on {{ $labels.instance }}"
+          description: "MySQL connection usage is {{ $value | humanize }}%. New connections will be refused."
+
+      # ── Slow Queries ────────────────────────────────────────────────────────
+      - alert: MySQLHighSlowQueryRate
+        expr: rate(mysql_global_status_slow_queries[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "High slow query rate on {{ $labels.instance }}"
+          description: "MySQL slow query rate is {{ $value | humanizePercentage }}/s on {{ $labels.instance }}."
+
+      # ── Replication ─────────────────────────────────────────────────────────
+      - alert: MySQLReplicationLagWarning
+        expr: mysql_slave_status_seconds_behind_master > 30
+        for: 2m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "MySQL replication lag > 30s on {{ $labels.instance }}"
+          description: "MySQL replica lag is {{ $value | humanizeDuration }} on {{ $labels.instance }}."
+
+      - alert: MySQLReplicationLagCritical
+        expr: mysql_slave_status_seconds_behind_master > 120
+        for: 2m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "MySQL replication lag > 2 minutes on {{ $labels.instance }}"
+
+      - alert: MySQLReplicationIOThreadDown
+        expr: mysql_slave_status_slave_io_running != 1
+        for: 1m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "MySQL replication IO thread is not running on {{ $labels.instance }}"
+
+      # ── InnoDB ──────────────────────────────────────────────────────────────
+      - alert: MySQLInnoDBBufferPoolLowHitRatio
+        expr: >
+          (1 - rate(mysql_global_status_innodb_buffer_pool_reads[5m])
+               / rate(mysql_global_status_innodb_buffer_pool_read_requests[5m])) * 100 < 90
+        for: 10m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "MySQL InnoDB buffer pool hit ratio < 90% on {{ $labels.instance }}"
+          description: "Buffer pool hit ratio is {{ $value | humanize }}%. Consider increasing innodb_buffer_pool_size."
+
+      # ── Disk ────────────────────────────────────────────────────────────────
+      - alert: MySQLDiskSpaceLow
+        expr: >
+          predict_linear(node_filesystem_avail_bytes{mountpoint="/var/lib/mysql"}[1h], 24 * 3600) < 0
+        for: 30m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "MySQL disk space will run out in less than 24 hours on {{ $labels.instance }}"

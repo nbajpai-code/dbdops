@@ -1,0 +1,108 @@
+groups:
+  - name: postgresql.alerts
+    rules:
+
+      # ── Availability ────────────────────────────────────────────────────────
+      - alert: PostgreSQLDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "PostgreSQL is DOWN on {{ $labels.instance }}"
+          description: "PostgreSQL exporter cannot reach PostgreSQL on {{ $labels.instance }}."
+          runbook: "https://github.com/nbajpai-code/dbdops/blob/main/docs/disaster-recovery.md#postgresql-portal--disaster-recovery"
+
+      # ── Connections ─────────────────────────────────────────────────────────
+      - alert: PostgreSQLHighConnectionUsage
+        expr: >
+          sum(pg_stat_activity_count) by (instance)
+          / pg_settings_max_connections * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "PostgreSQL connection usage > 80% on {{ $labels.instance }}"
+          description: "PostgreSQL is using {{ $value | humanize }}% of max_connections."
+
+      - alert: PostgreSQLConnectionsExhausted
+        expr: >
+          sum(pg_stat_activity_count) by (instance)
+          / pg_settings_max_connections * 100 > 95
+        for: 2m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "PostgreSQL near connection limit on {{ $labels.instance }}"
+
+      # ── Replication ─────────────────────────────────────────────────────────
+      - alert: PostgreSQLReplicationLag
+        expr: pg_replication_lag > 60
+        for: 2m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "PostgreSQL replication lag > 60s on {{ $labels.instance }}"
+          description: "Replica lag is {{ $value | humanizeDuration }} on {{ $labels.instance }}."
+
+      - alert: PostgreSQLReplicationLagCritical
+        expr: pg_replication_lag > 300
+        for: 2m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "PostgreSQL replication lag > 5 minutes on {{ $labels.instance }}"
+
+      # ── Long-Running Queries ─────────────────────────────────────────────────
+      - alert: PostgreSQLLongRunningQuery
+        expr: >
+          pg_stat_activity_max_tx_duration{datname!~"template.*|postgres"} > 300
+        for: 2m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "Long-running PostgreSQL query on {{ $labels.instance }}"
+          description: "Query running for {{ $value | humanizeDuration }} in database {{ $labels.datname }}."
+
+      # ── Cache Hit Ratio ──────────────────────────────────────────────────────
+      - alert: PostgreSQLLowCacheHitRatio
+        expr: >
+          pg_stat_database_blks_hit
+          / (pg_stat_database_blks_hit + pg_stat_database_blks_read + 1) * 100 < 90
+        for: 10m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "PostgreSQL cache hit ratio < 90% on {{ $labels.instance }}"
+          description: "Cache hit ratio is {{ $value | humanize }}% for database {{ $labels.datname }}. Consider increasing shared_buffers."
+
+      # ── Table Bloat ──────────────────────────────────────────────────────────
+      - alert: PostgreSQLDeadTuplesHigh
+        expr: >
+          pg_stat_user_tables_n_dead_tup > 100000
+        for: 30m
+        labels:
+          severity: warning
+          team: database
+        annotations:
+          summary: "High dead tuple count in {{ $labels.relname }} on {{ $labels.instance }}"
+          description: "Table {{ $labels.schemaname }}.{{ $labels.relname }} has {{ $value }} dead tuples. Manual VACUUM may be needed."
+
+      # ── Vacuum ──────────────────────────────────────────────────────────────
+      - alert: PostgreSQLVacuumNotRunning
+        expr: >
+          time() - pg_stat_user_tables_last_autovacuum > 86400
+        for: 1h
+        labels:
+          severity: info
+          team: database
+        annotations:
+          summary: "Autovacuum has not run on {{ $labels.relname }} in 24 hours"
+          description: "Table {{ $labels.schemaname }}.{{ $labels.relname }} last vacuumed {{ $value | humanizeDuration }} ago."

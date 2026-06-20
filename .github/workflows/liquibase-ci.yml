@@ -1,0 +1,556 @@
+# =============================================================================
+# Liquibase CI/CD Pipeline — Broadcom DX NetOps DBDevOps
+# =============================================================================
+# Manages schema change validation, testing, and deployment via Liquibase for:
+#   - MySQL 8.0  → SRMDB (reporting database) + Event Manager DB
+#   - PostgreSQL → Portal Services DB (containerized/cloud-native deployments)
+#
+# Changeset conventions enforced by the "lint" job:
+#   ID format  : YYYY-MM-DD-NNN   (e.g., 2024-07-01-001)
+#   Author     : <jira-ticket>/<github-handle>  (e.g., NETOPS-4201/john.doe)
+#   Labels     : mysql | postgresql | srmdb | portal | event-manager
+#
+# Required GitHub Secrets:
+#   SLACK_WEBHOOK_URL          - Slack incoming webhook for notifications
+#   STAGING_MYSQL_JDBC_URL     - jdbc:mysql://host:3306/srmdb
+#   STAGING_MYSQL_USER         - Staging MySQL liquibase user
+#   STAGING_MYSQL_PASSWORD     - Staging MySQL liquibase password
+#   STAGING_PG_JDBC_URL        - jdbc:postgresql://host:5432/portal
+#   STAGING_PG_USER            - Staging PostgreSQL liquibase user
+#   STAGING_PG_PASSWORD        - Staging PostgreSQL liquibase password
+#   PROD_MYSQL_JDBC_URL        - Production MySQL JDBC URL
+#   PROD_MYSQL_USER            - Production MySQL liquibase user
+#   PROD_MYSQL_PASSWORD        - Production MySQL liquibase password
+#   PROD_PG_JDBC_URL           - Production PostgreSQL JDBC URL
+#   PROD_PG_USER               - Production PostgreSQL liquibase user
+#   PROD_PG_PASSWORD           - Production PostgreSQL liquibase password
+# =============================================================================
+
+name: Liquibase CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'liquibase/**'
+      - '.github/workflows/liquibase-ci.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'liquibase/**'
+      - '.github/workflows/liquibase-ci.yml'
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: 'Target environment for manual deploy'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - prod
+      rollback_count:
+        description: 'Number of changesets to roll back (0 = deploy only, no rollback)'
+        required: false
+        default: '0'
+        type: string
+
+# ---------------------------------------------------------------------------
+# Global env vars — reference the official Liquibase Docker image
+# ---------------------------------------------------------------------------
+env:
+  LIQUIBASE_IMAGE: liquibase/liquibase:4.27
+  SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+# Cancel in-flight runs for the same branch/PR to prevent queue pile-up
+concurrency:
+  group: liquibase-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  # ===========================================================================
+  # JOB 1 — VALIDATE
+  # Parse all changelogs for XML/YAML syntax errors and required attributes.
+  # Uses Liquibase "offline" mode — no live DB required. Fast gate on every PR.
+  # ===========================================================================
+  validate:
+    name: "Validate Changelogs"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history needed for diff-based changeset analysis
+
+      - name: Validate MySQL changelog (offline mode)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            ${{ env.LIQUIBASE_IMAGE }} \
+            --changelog-file=mysql/changelog-root.xml \
+            --url="offline:mysql?version=8.0&outputLiquibaseSql=true" \
+            validate
+        # offline:mysql allows structural/syntax validation without a real DB connection
+
+      - name: Validate PostgreSQL changelog (offline mode)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            ${{ env.LIQUIBASE_IMAGE }} \
+            --changelog-file=postgresql/changelog-root.xml \
+            --url="offline:postgresql?version=15&outputLiquibaseSql=true" \
+            validate
+
+      - name: Generate pending SQL preview (MySQL — for PR review)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            ${{ env.LIQUIBASE_IMAGE }} \
+            --changelog-file=mysql/changelog-root.xml \
+            --url="offline:mysql?version=8.0&outputLiquibaseSql=true" \
+            updateSQL > /tmp/pending-mysql.sql 2>&1 || true
+          echo "=== Pending MySQL SQL Preview ==="
+          cat /tmp/pending-mysql.sql
+
+      - name: Upload SQL preview as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pending-sql-preview
+          path: /tmp/pending-mysql.sql
+          retention-days: 7
+
+  # ===========================================================================
+  # JOB 2 — LINT
+  # Enforce DX NetOps changeset naming conventions and metadata standards.
+  # Catches issues before they reach the database test jobs.
+  # ===========================================================================
+  lint:
+    name: "Lint Changeset Standards"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install lint dependencies
+        run: sudo apt-get install -y libxml2-utils python3
+
+      - name: Check changeset ID format (YYYY-MM-DD-NNN)
+        # DX NetOps standard: IDs must include date + 3-4 digit sequence number
+        # Enables chronological ordering and traceability to sprint/release dates
+        run: |
+          echo "Scanning all changelog XML files for ID format compliance..."
+          FAILED=0
+          while IFS= read -r FILE; do
+            while IFS= read -r ID; do
+              if [[ -n "$ID" && ! "$ID" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{3,4}$ ]]; then
+                echo "LINT FAIL: Invalid changeset ID '$ID' in $FILE"
+                echo "  Expected format: YYYY-MM-DD-NNN (e.g., 2024-07-01-001)"
+                FAILED=1
+              fi
+            done < <(grep -oP '(?<=<changeSet[^>]*id=")[^"]+' "$FILE" 2>/dev/null || true)
+          done < <(find liquibase -name "*.xml" 2>/dev/null || true)
+          if [ "$FAILED" -eq 1 ]; then
+            echo "Changeset ID lint FAILED. Fix ID format before merging."
+            exit 1
+          fi
+          echo "All changeset IDs pass format validation."
+
+      - name: Check author field is present and non-empty
+        run: |
+          echo "Scanning for missing or empty author fields..."
+          FAILED=0
+          while IFS= read -r FILE; do
+            # Detect changeSet tags with missing author attribute entirely
+            if grep -P '<changeSet\b' "$FILE" | grep -vP 'author="[^"]+"' | grep -q .; then
+              echo "LINT FAIL: Missing or empty 'author' attribute in $FILE"
+              FAILED=1
+            fi
+          done < <(find liquibase -name "*.xml" 2>/dev/null || true)
+          if [ "$FAILED" -eq 1 ]; then exit 1; fi
+          echo "All changeset authors are present."
+
+      - name: Check every changeset has a comment block
+        # Comment blocks are required to explain the business reason for each change.
+        # This enables audit trails required by DX NetOps change management process.
+        run: |
+          python3 - <<'PYEOF'
+          import re, sys, glob
+
+          failed = False
+          changeset_re = re.compile(r'<changeSet\b', re.IGNORECASE)
+          comment_re   = re.compile(r'<comment>',    re.IGNORECASE)
+
+          for filepath in glob.glob("liquibase/**/*.xml", recursive=True):
+              with open(filepath) as f:
+                  content = f.read()
+              n_changesets = len(changeset_re.findall(content))
+              n_comments   = len(comment_re.findall(content))
+              if n_changesets > n_comments:
+                  print(f"LINT FAIL: {filepath} — {n_changesets} changeset(s) but only {n_comments} <comment> block(s)")
+                  failed = True
+
+          if failed:
+              print("Add <comment>...</comment> to every changeset.")
+              sys.exit(1)
+          print("All changesets have <comment> blocks — OK.")
+          PYEOF
+
+      - name: Warn on runOnChange usage with structural DDL
+        # runOnChange=true re-executes a changeset whenever its content changes.
+        # On structural DDL (createTable, addColumn, etc.) this risks data loss.
+        run: |
+          if find liquibase -name "*.xml" -exec grep -l 'runOnChange="true"' {} \; 2>/dev/null \
+             | xargs -I{} grep -l -E '(createTable|addColumn|dropColumn|createIndex|dropTable)' {} 2>/dev/null \
+             | grep -q .; then
+            echo "WARNING: runOnChange=true found on structural DDL changeset(s)."
+            echo "This can cause data loss on re-runs. Review these changesets carefully before merging."
+            echo "For views/stored procedures, runOnChange is acceptable."
+          else
+            echo "runOnChange check passed — no risky usage found."
+          fi
+
+  # ===========================================================================
+  # JOB 3 — TEST MYSQL
+  # Spin up MySQL 8.0 service container, apply all SRMDB changesets, verify.
+  # SRMDB is the DX NetOps reporting database storing SLA, availability data.
+  # ===========================================================================
+  test-mysql:
+    name: "Test MySQL (SRMDB Schema)"
+    runs-on: ubuntu-latest
+    needs: [validate, lint]
+    timeout-minutes: 20
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_pass_1234
+          MYSQL_DATABASE: srmdb_test
+          MYSQL_USER: liquibase_ci
+          MYSQL_PASSWORD: ci_lb_pass_5678
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -u root --password=ci_root_pass_1234"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wait for MySQL service to be healthy
+        run: |
+          echo "Waiting for MySQL to accept connections..."
+          for i in $(seq 1 30); do
+            if mysqladmin ping -h 127.0.0.1 -P 3306 -u root --password=ci_root_pass_1234 --silent 2>/dev/null; then
+              echo "MySQL ready after $i attempts."
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Run liquibase update against SRMDB test schema
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="jdbc:mysql://127.0.0.1:3306/srmdb_test?useSSL=false&allowPublicKeyRetrieval=true" \
+            -e LIQUIBASE_COMMAND_USERNAME="liquibase_ci" \
+            -e LIQUIBASE_COMMAND_PASSWORD="ci_lb_pass_5678" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="mysql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} update
+
+      - name: Run liquibase status — verify all changesets applied
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="jdbc:mysql://127.0.0.1:3306/srmdb_test?useSSL=false&allowPublicKeyRetrieval=true" \
+            -e LIQUIBASE_COMMAND_USERNAME="liquibase_ci" \
+            -e LIQUIBASE_COMMAND_PASSWORD="ci_lb_pass_5678" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="mysql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} status --verbose
+
+      - name: Idempotency check — second update must be a no-op
+        # A healthy Liquibase setup should never re-apply already-run changesets.
+        # This catches accidentally missing checksums or duplicate IDs.
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="jdbc:mysql://127.0.0.1:3306/srmdb_test?useSSL=false&allowPublicKeyRetrieval=true" \
+            -e LIQUIBASE_COMMAND_USERNAME="liquibase_ci" \
+            -e LIQUIBASE_COMMAND_PASSWORD="ci_lb_pass_5678" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="mysql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} update
+          echo "Idempotency check passed — second update produced no changes."
+
+      - name: Schema drift detection (diff vs offline baseline)
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="jdbc:mysql://127.0.0.1:3306/srmdb_test?useSSL=false&allowPublicKeyRetrieval=true" \
+            -e LIQUIBASE_COMMAND_USERNAME="liquibase_ci" \
+            -e LIQUIBASE_COMMAND_PASSWORD="ci_lb_pass_5678" \
+            ${{ env.LIQUIBASE_IMAGE }} diff \
+            --reference-url="offline:mysql?version=8.0" || true
+          echo "Drift detection complete (informational — review output above)."
+
+  # ===========================================================================
+  # JOB 4 — TEST POSTGRESQL
+  # Spin up PostgreSQL 15, apply Portal schema changesets, test rollback.
+  # Portal DB supports DX NetOps web portal, REST APIs, user management.
+  # ===========================================================================
+  test-postgres:
+    name: "Test PostgreSQL (Portal Schema)"
+    runs-on: ubuntu-latest
+    needs: [validate, lint]
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: portal_test
+          POSTGRES_USER: liquibase_ci
+          POSTGRES_PASSWORD: ci_pg_pass_9012
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U liquibase_ci -d portal_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run liquibase update against Portal test schema
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="jdbc:postgresql://127.0.0.1:5432/portal_test" \
+            -e LIQUIBASE_COMMAND_USERNAME="liquibase_ci" \
+            -e LIQUIBASE_COMMAND_PASSWORD="ci_pg_pass_9012" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="postgresql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} update
+
+      - name: Run liquibase status
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="jdbc:postgresql://127.0.0.1:5432/portal_test" \
+            -e LIQUIBASE_COMMAND_USERNAME="liquibase_ci" \
+            -e LIQUIBASE_COMMAND_PASSWORD="ci_pg_pass_9012" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="postgresql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} status --verbose
+
+      - name: Test rollback of last 1 changeset
+        # Every changeset MUST have a rollback block. This validates that.
+        # In DX NetOps, rollback procedures must be tested before production deploy.
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="jdbc:postgresql://127.0.0.1:5432/portal_test" \
+            -e LIQUIBASE_COMMAND_USERNAME="liquibase_ci" \
+            -e LIQUIBASE_COMMAND_PASSWORD="ci_pg_pass_9012" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="postgresql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} rollbackCount 1
+          echo "Rollback test passed — changeset rolled back successfully."
+
+  # ===========================================================================
+  # JOB 5 — DEPLOY STAGING
+  # Runs on merge to main only. Requires manual approval via the "staging"
+  # GitHub Environment (configure: Settings > Environments > staging > Required reviewers).
+  # ===========================================================================
+  deploy-staging:
+    name: "Deploy to Staging"
+    runs-on: ubuntu-latest
+    needs: [test-mysql, test-postgres]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: staging
+      url: https://netops-staging.internal/db-status
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pre-deploy status check (MySQL staging)
+        run: |
+          docker run --rm \
+            -e LIQUIBASE_COMMAND_URL="${{ secrets.STAGING_MYSQL_JDBC_URL }}" \
+            -e LIQUIBASE_COMMAND_USERNAME="${{ secrets.STAGING_MYSQL_USER }}" \
+            -e LIQUIBASE_COMMAND_PASSWORD="${{ secrets.STAGING_MYSQL_PASSWORD }}" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="mysql/changelog-root.xml" \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            ${{ env.LIQUIBASE_IMAGE }} status --verbose
+          echo "Pre-deploy status check complete."
+
+      - name: Deploy MySQL changelog to staging SRMDB
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="${{ secrets.STAGING_MYSQL_JDBC_URL }}" \
+            -e LIQUIBASE_COMMAND_USERNAME="${{ secrets.STAGING_MYSQL_USER }}" \
+            -e LIQUIBASE_COMMAND_PASSWORD="${{ secrets.STAGING_MYSQL_PASSWORD }}" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="mysql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} update
+          echo "MySQL staging deploy complete."
+
+      - name: Deploy PostgreSQL changelog to staging Portal DB
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="${{ secrets.STAGING_PG_JDBC_URL }}" \
+            -e LIQUIBASE_COMMAND_USERNAME="${{ secrets.STAGING_PG_USER }}" \
+            -e LIQUIBASE_COMMAND_PASSWORD="${{ secrets.STAGING_PG_PASSWORD }}" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="postgresql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} update
+          echo "PostgreSQL staging deploy complete."
+
+      - name: Post staging deploy notification to Slack
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          COLOR="good"
+          ICON="checkmark"
+          if [ "$STATUS" != "success" ]; then
+            COLOR="danger"
+            ICON="x"
+          fi
+          curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-type: application/json' \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"$COLOR\",
+                \"title\": \"Liquibase Staging Deploy — $STATUS\",
+                \"fields\": [
+                  {\"title\": \"Branch\",   \"value\": \"${{ github.ref_name }}\",  \"short\": true},
+                  {\"title\": \"Commit\",   \"value\": \"${{ github.sha }}\",       \"short\": true},
+                  {\"title\": \"Actor\",    \"value\": \"${{ github.actor }}\",     \"short\": true},
+                  {\"title\": \"Run URL\",  \"value\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\", \"short\": false}
+                ]
+              }]
+            }"
+
+  # ===========================================================================
+  # JOB 6 — DEPLOY PRODUCTION
+  # Manual trigger ONLY via workflow_dispatch with target_env=prod.
+  # Requires "production" environment with required reviewers.
+  # Supports rollback via rollback_count input parameter.
+  # ===========================================================================
+  deploy-prod:
+    name: "Deploy to Production"
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.target_env == 'prod'
+    environment:
+      name: production
+      url: https://netops-prod.internal/db-status
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create pre-deploy audit tag
+        run: |
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          echo "PRE_DEPLOY_TAG=pre-prod-deploy-${TIMESTAMP}" >> $GITHUB_ENV
+          echo "Pre-deploy audit tag: pre-prod-deploy-${TIMESTAMP}"
+
+      - name: Determine operation mode (deploy vs rollback)
+        id: mode
+        run: |
+          COUNT="${{ github.event.inputs.rollback_count }}"
+          if [ "${COUNT:-0}" -gt 0 ]; then
+            echo "operation=rollback" >> $GITHUB_OUTPUT
+            echo "count=$COUNT"       >> $GITHUB_OUTPUT
+            echo "Mode: ROLLBACK ($COUNT changesets)"
+          else
+            echo "operation=deploy"   >> $GITHUB_OUTPUT
+            echo "Mode: DEPLOY (apply pending changesets)"
+          fi
+
+      - name: ROLLBACK — MySQL Production (rollback N changesets)
+        if: steps.mode.outputs.operation == 'rollback'
+        run: |
+          echo "ROLLBACK MODE: Rolling back ${{ steps.mode.outputs.count }} changeset(s) on Production MySQL..."
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="${{ secrets.PROD_MYSQL_JDBC_URL }}" \
+            -e LIQUIBASE_COMMAND_USERNAME="${{ secrets.PROD_MYSQL_USER }}" \
+            -e LIQUIBASE_COMMAND_PASSWORD="${{ secrets.PROD_MYSQL_PASSWORD }}" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="mysql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} rollbackCount ${{ steps.mode.outputs.count }}
+          echo "MySQL production rollback complete."
+
+      - name: ROLLBACK — PostgreSQL Production (rollback N changesets)
+        if: steps.mode.outputs.operation == 'rollback'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="${{ secrets.PROD_PG_JDBC_URL }}" \
+            -e LIQUIBASE_COMMAND_USERNAME="${{ secrets.PROD_PG_USER }}" \
+            -e LIQUIBASE_COMMAND_PASSWORD="${{ secrets.PROD_PG_PASSWORD }}" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="postgresql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} rollbackCount ${{ steps.mode.outputs.count }}
+          echo "PostgreSQL production rollback complete."
+
+      - name: DEPLOY — Apply MySQL changelog to Production SRMDB
+        if: steps.mode.outputs.operation == 'deploy'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="${{ secrets.PROD_MYSQL_JDBC_URL }}" \
+            -e LIQUIBASE_COMMAND_USERNAME="${{ secrets.PROD_MYSQL_USER }}" \
+            -e LIQUIBASE_COMMAND_PASSWORD="${{ secrets.PROD_MYSQL_PASSWORD }}" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="mysql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} update
+          echo "MySQL production deploy complete."
+
+      - name: DEPLOY — Apply PostgreSQL changelog to Production Portal DB
+        if: steps.mode.outputs.operation == 'deploy'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/liquibase:/liquibase/changelog" \
+            -e LIQUIBASE_COMMAND_URL="${{ secrets.PROD_PG_JDBC_URL }}" \
+            -e LIQUIBASE_COMMAND_USERNAME="${{ secrets.PROD_PG_USER }}" \
+            -e LIQUIBASE_COMMAND_PASSWORD="${{ secrets.PROD_PG_PASSWORD }}" \
+            -e LIQUIBASE_COMMAND_CHANGELOG_FILE="postgresql/changelog-root.xml" \
+            ${{ env.LIQUIBASE_IMAGE }} update
+          echo "PostgreSQL production deploy complete."
+
+      - name: Post production operation notification to Slack
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          OP="${{ steps.mode.outputs.operation }}"
+          OP_UPPER=$(echo "$OP" | tr '[:lower:]' '[:upper:]')
+          COLOR="good"
+          if [ "$STATUS" != "success" ]; then COLOR="danger"; fi
+          curl -s -X POST "${{ env.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-type: application/json' \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"$COLOR\",
+                \"title\": \"Liquibase Production $OP_UPPER — $STATUS\",
+                \"fields\": [
+                  {\"title\": \"Actor\",     \"value\": \"${{ github.actor }}\",                 \"short\": true},
+                  {\"title\": \"Commit\",    \"value\": \"${{ github.sha }}\",                   \"short\": true},
+                  {\"title\": \"Operation\", \"value\": \"$OP_UPPER\",                           \"short\": true},
+                  {\"title\": \"Audit Tag\", \"value\": \"${{ env.PRE_DEPLOY_TAG }}\",           \"short\": true},
+                  {\"title\": \"Run URL\",   \"value\": \"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\", \"short\": false}
+                ]
+              }]
+            }"

@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ============================================================
+  DX NetOps Master Changelog
+  ============================================================
+  This is the root changelog for all Broadcom DX NetOps
+  database schema migrations managed by Liquibase.
+
+  Structure:
+    - Includes are ordered: MySQL → PostgreSQL → Vertica
+    - Each sub-changelog is responsible for a specific
+      database tier and its associated schema(s).
+
+  Contexts available:
+    dev      - Developer local machines / Docker Compose
+    staging  - QA and integration environments
+    prod     - Production deployments only
+    seed     - Reference / seed data inserts
+    perf     - Performance indexes, partitions (prod/perf envs)
+
+  Labels follow the release train:
+    release-24.1, release-24.2, hotfix-KT-XXXX
+
+  Usage:
+    liquibase --defaults-file=liquibase-mysql.properties \
+              --contexts=prod --labels="release-24.2" update
+  ============================================================
+-->
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:ext="http://www.liquibase.org/xml/ns/dbchangelog-ext"
+    xsi:schemaLocation="
+        http://www.liquibase.org/xml/ns/dbchangelog
+        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.25.xsd
+        http://www.liquibase.org/xml/ns/dbchangelog-ext
+        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-ext.xsd">
+
+    <!-- ======================================================
+         PRECONDITIONS
+         Ensure Liquibase is compatible and target DB is accessible.
+         ====================================================== -->
+    <preConditions onFail="HALT" onError="HALT">
+        <dbms type="mysql,postgresql,h2"/>
+        <runningAs username="${db.username}"/>
+    </preConditions>
+
+    <!-- ======================================================
+         PROPERTY DEFINITIONS
+         Override via -D flags or liquibase.properties.
+         ====================================================== -->
+    <property name="dx.release" value="24.2.0"/>
+    <property name="platform.team" value="platform-dba"/>
+
+    <!-- ======================================================
+         SECTION 1: MySQL — SRMDB and Event Manager
+         Applied when running against MySQL targets.
+         The dbms filter ensures these changesets are skipped
+         when running against PostgreSQL or Vertica targets.
+         ====================================================== -->
+
+    <!-- Changeset tag: mark the start of the MySQL migration block -->
+    <changeSet id="tag-mysql-block-start" author="platform-dba" dbms="mysql"
+               context="dev,staging,prod">
+        <tagDatabase tag="mysql-schema-baseline"/>
+        <comment>
+            Tag marking the baseline of all MySQL schema changesets.
+            Roll back to this tag to undo all MySQL DDL changes.
+        </comment>
+    </changeSet>
+
+    <!-- Include MySQL SRMDB Core Tables -->
+    <include
+        file="changelog/mysql/001-create-srmdb-tables.sql"
+        relativeToChangelogFile="true"
+        context="dev,staging,prod"/>
+
+    <!-- Include MySQL Event Manager Schema -->
+    <include
+        file="changelog/mysql/002-create-event-manager-schema.sql"
+        relativeToChangelogFile="true"
+        context="dev,staging,prod"/>
+
+    <!-- Include MySQL Performance Indexes (perf + prod contexts) -->
+    <include
+        file="changelog/mysql/003-add-device-manager-indexes.sql"
+        relativeToChangelogFile="true"
+        context="dev,staging,prod,perf"/>
+
+    <!-- ======================================================
+         SECTION 2: PostgreSQL — Portal and IAM
+         Applied when running against PostgreSQL targets.
+         ====================================================== -->
+
+    <changeSet id="tag-postgres-block-start" author="platform-dba" dbms="postgresql"
+               context="dev,staging,prod">
+        <tagDatabase tag="postgres-schema-baseline"/>
+        <comment>
+            Tag marking the baseline of all PostgreSQL schema changesets.
+        </comment>
+    </changeSet>
+
+    <!-- Include PostgreSQL Portal Schema -->
+    <include
+        file="changelog/postgresql/001-create-portal-schema.sql"
+        relativeToChangelogFile="true"
+        context="dev,staging,prod"/>
+
+    <!-- Include PostgreSQL User Management -->
+    <include
+        file="changelog/postgresql/002-create-user-management.sql"
+        relativeToChangelogFile="true"
+        context="dev,staging,prod"/>
+
+    <!-- ======================================================
+         SECTION 3: Vertica — NetOps Flow and Performance Metrics
+         NOTE: Vertica does not support transactional DDL.
+         All Vertica changesets use runInTransaction:false.
+         The Vertica JDBC driver must be present in lib/.
+         ====================================================== -->
+
+    <changeSet id="tag-vertica-block-start" author="platform-dba" dbms="vertica"
+               context="dev,staging,prod" runInTransaction="false">
+        <tagDatabase tag="vertica-schema-baseline"/>
+        <comment>
+            Tag marking the baseline of all Vertica schema changesets.
+            Note: Vertica DDL is non-transactional. Roll-forward only
+            in production — always test rollback scripts in staging first.
+        </comment>
+    </changeSet>
+
+    <!-- Include Vertica Flow Analytics Tables -->
+    <include
+        file="changelog/vertica/001-create-flow-analytics-tables.sql"
+        relativeToChangelogFile="true"
+        context="dev,staging,prod"/>
+
+    <!-- Include Vertica Performance Metrics Schema -->
+    <include
+        file="changelog/vertica/002-create-performance-metrics-schema.sql"
+        relativeToChangelogFile="true"
+        context="dev,staging,prod,perf"/>
+
+    <!-- ======================================================
+         SECTION 4: Cross-database — Release Tags
+         Applied to all targets; records release milestones.
+         ====================================================== -->
+
+    <changeSet id="tag-release-24.2.0" author="platform-dba"
+               context="staging,prod" labels="release-24.2">
+        <tagDatabase tag="v24.2.0"/>
+        <comment>
+            Release tag for DX NetOps 24.2.0.
+            Rollback to this tag before deploying 24.3.x if needed.
+            Command: liquibase rollback v24.2.0
+        </comment>
+    </changeSet>
+
+</databaseChangeLog>

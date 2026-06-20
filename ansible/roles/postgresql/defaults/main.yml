@@ -1,0 +1,9 @@
+---
+postgres_version: 15
+postgres_port: 5432
+postgres_shared_buffers: "256MB"
+postgres_work_mem: "16MB"
+postgres_max_connections: 200
+postgres_wal_level: replica
+postgres_backup_dir: /var/backups/postgresql
+postgres_backup_retain_days: 7

@@ -1,0 +1,54 @@
+---
+# =============================================================================
+# playbooks/mysql-setup.yml
+# DX NetOps MySQL Server Setup Playbook
+# Installs and configures MySQL 8.0 for SRMDB and Event Manager.
+# Usage: ansible-playbook playbooks/mysql-setup.yml -i inventory/dev.ini --ask-vault-pass
+# =============================================================================
+
+- name: Setup MySQL for DX NetOps
+  hosts: mysql_servers
+  become: true
+  vars_files:
+    - "{{ inventory_dir }}/group_vars/mysql_servers/vault.yml"
+
+  pre_tasks:
+    - name: Verify target OS
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == "RedHat" or ansible_os_family == "Debian"
+        fail_msg: "This playbook supports RHEL/CentOS/Ubuntu only"
+
+    - name: Check available disk space
+      ansible.builtin.assert:
+        that:
+          - item.size_available > 10737418240  # 10 GB minimum
+        fail_msg: "Insufficient disk space on {{ item.mount }}"
+      loop: "{{ ansible_mounts | selectattr('mount', 'equalto', '/') | list }}"
+
+  roles:
+    - role: mysql
+
+  post_tasks:
+    - name: Verify MySQL is running
+      ansible.builtin.service:
+        name: mysql
+        state: started
+      register: mysql_status
+
+    - name: Verify SRMDB database exists
+      community.mysql.mysql_db:
+        login_user: root
+        login_password: "{{ vault_mysql_root_password }}"
+        name: srmdb
+        state: present
+      check_mode: true
+      register: srmdb_check
+
+    - name: Print setup summary
+      ansible.builtin.debug:
+        msg:
+          - "✅ MySQL setup complete on {{ inventory_hostname }}"
+          - "   MySQL version: {{ mysql_version | default('unknown') }}"
+          - "   Databases: srmdb, event_manager"
+          - "   Status: {{ mysql_status.state }}"

@@ -1,0 +1,116 @@
+# =============================================================================
+# Liquibase Local Development Environment
+# =============================================================================
+# Spins up MySQL 8.0 + PostgreSQL 15 + Liquibase CLI for local testing
+# Usage:
+#   docker compose up -d        # Start all services
+#   docker compose logs -f      # Follow logs
+#   docker compose down -v      # Teardown + remove volumes
+
+version: "3.9"
+
+services:
+  # ── MySQL 8.0 ── SRMDB + Event Manager ──────────────────────────────────────
+  mysql:
+    image: mysql:8.0
+    container_name: dbdops-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: srmdb
+      MYSQL_USER: srmdb_admin
+      MYSQL_PASSWORD: srmdb_pass123
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./init-mysql:/docker-entrypoint-initdb.d:ro
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --innodb-buffer-pool-size=512M
+      --max-connections=200
+      --slow-query-log=1
+      --slow-query-log-file=/var/log/mysql/slow.log
+      --long-query-time=2
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-prootpassword"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ── PostgreSQL 15 ── Portal Schema ───────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: dbdops-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: portal
+      POSTGRES_USER: portal_admin
+      POSTGRES_PASSWORD: portal_pass123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U portal_admin -d portal"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── Adminer ── Web-based DB management UI ────────────────────────────────────
+  adminer:
+    image: adminer:latest
+    container_name: dbdops-adminer
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  # ── Liquibase ── MySQL migrations ─────────────────────────────────────────────
+  liquibase-mysql:
+    image: liquibase/liquibase:4.27
+    container_name: dbdops-liquibase-mysql
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      LIQUIBASE_COMMAND_URL: jdbc:mysql://mysql:3306/srmdb?allowPublicKeyRetrieval=true&useSSL=false
+      LIQUIBASE_COMMAND_USERNAME: srmdb_admin
+      LIQUIBASE_COMMAND_PASSWORD: srmdb_pass123
+      LIQUIBASE_COMMAND_CHANGELOG_FILE: changelog/db.changelog-master.xml
+    volumes:
+      - ./changelog:/liquibase/changelog:ro
+    command: update
+    profiles:
+      - migrate  # Only runs with: docker compose --profile migrate up
+
+  # ── Liquibase ── PostgreSQL migrations ────────────────────────────────────────
+  liquibase-postgres:
+    image: liquibase/liquibase:4.27
+    container_name: dbdops-liquibase-postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      LIQUIBASE_COMMAND_URL: jdbc:postgresql://postgres:5432/portal
+      LIQUIBASE_COMMAND_USERNAME: portal_admin
+      LIQUIBASE_COMMAND_PASSWORD: portal_pass123
+      LIQUIBASE_COMMAND_CHANGELOG_FILE: changelog/db.changelog-master.xml
+    volumes:
+      - ./changelog:/liquibase/changelog:ro
+    command: update
+    profiles:
+      - migrate
+
+volumes:
+  mysql_data:
+    driver: local
+  postgres_data:
+    driver: local

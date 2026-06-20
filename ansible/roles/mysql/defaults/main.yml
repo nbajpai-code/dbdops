@@ -1,0 +1,37 @@
+---
+# MySQL role defaults — override in inventory group_vars or playbook vars
+mysql_version: "8.0"
+mysql_port: 3306
+mysql_bind_address: "0.0.0.0"
+
+# InnoDB settings (tune per environment)
+mysql_innodb_buffer_pool_size: "512M"     # Production: 70-80% of RAM
+mysql_innodb_buffer_pool_instances: 1     # Production: 1 per GB of buffer pool
+mysql_innodb_log_file_size: "256M"
+mysql_innodb_flush_log_at_trx_commit: 1  # 1=ACID, 2=performance (lose 1s on crash)
+mysql_innodb_flush_method: "O_DIRECT"
+
+# Connections
+mysql_max_connections: 200               # Production SRMDB: 300-500
+mysql_max_allowed_packet: "64M"
+mysql_wait_timeout: 28800                # 8 hours
+mysql_interactive_timeout: 28800
+
+# Query performance
+mysql_query_cache_type: 0                # Disabled (deprecated in 8.0)
+mysql_slow_query_log: 1
+mysql_slow_query_log_file: "/var/log/mysql/slow.log"
+mysql_long_query_time: 2                 # Seconds
+
+# Character set
+mysql_character_set_server: "utf8mb4"
+mysql_collation_server: "utf8mb4_unicode_ci"
+
+# Databases and users (override in playbook or vars)
+mysql_databases:
+  - srmdb
+  - event_manager
+
+# Backup settings
+mysql_backup_dir: "/var/backups/mysql"
+mysql_backup_retain_days: 7

@@ -1,0 +1,205 @@
+# =============================================================================
+# docker/full-stack/docker-compose.yml
+# Complete DX NetOps-style Local Development Stack
+# =============================================================================
+# Services:
+#   - MySQL 8.0    (SRMDB + Event Manager)   → localhost:3306
+#   - PostgreSQL 15 (Portal)                  → localhost:5432
+#   - Adminer      (MySQL/PG Web UI)          → http://localhost:8080
+#   - pgAdmin 4    (PostgreSQL Web UI)        → http://localhost:5050
+#   - Prometheus   (Metrics)                  → http://localhost:9090
+#   - Grafana      (Dashboards)               → http://localhost:3000
+#   - mysql-exporter (Prometheus metrics)     → localhost:9104
+#   - postgres-exporter (Prometheus metrics)  → localhost:9187
+#
+# Usage:
+#   cp .env.example .env          # Edit credentials
+#   docker compose up -d          # Start all services
+#   docker compose down -v        # Teardown + remove volumes
+
+version: "3.9"
+
+services:
+  # ── MySQL 8.0 ─────────────────────────────────────────────────────────────
+  mysql:
+    image: mysql:8.0
+    container_name: dbdops-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
+      MYSQL_DATABASE: srmdb
+      MYSQL_USER: ${MYSQL_USER:-srmdb_admin}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-srmdb_pass123}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql-init:/docker-entrypoint-initdb.d:ro
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --innodb-buffer-pool-size=512M
+      --max-connections=200
+      --slow-query-log=1
+      --slow-query-log-file=/var/log/mysql/slow.log
+      --long-query-time=2
+      --performance-schema=ON
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-rootpassword}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - dbdops-net
+
+  # ── PostgreSQL 15 ─────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: dbdops-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: portal
+      POSTGRES_USER: ${POSTGRES_USER:-portal_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-portal_pass123}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --locale=en_US.UTF-8"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-portal_admin} -d portal"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - dbdops-net
+
+  # ── Adminer ── Web DB management UI ───────────────────────────────────────
+  adminer:
+    image: adminer:4
+    container_name: dbdops-adminer
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: mysql
+      ADMINER_DESIGN: pepa-linha-dark
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - dbdops-net
+
+  # ── pgAdmin 4 ─────────────────────────────────────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: dbdops-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@dbdops.local}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+    ports:
+      - "5050:80"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - dbdops-net
+
+  # ── MySQL Exporter ── Prometheus metrics ──────────────────────────────────
+  mysql-exporter:
+    image: prom/mysqld-exporter:latest
+    container_name: dbdops-mysql-exporter
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: "root:${MYSQL_ROOT_PASSWORD:-rootpassword}@(mysql:3306)/"
+    ports:
+      - "9104:9104"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command:
+      - "--collect.global_status"
+      - "--collect.global_variables"
+      - "--collect.info_schema.innodb_metrics"
+      - "--collect.info_schema.tables"
+      - "--collect.slave_status"
+      - "--collect.info_schema.processlist"
+    networks:
+      - dbdops-net
+
+  # ── PostgreSQL Exporter ── Prometheus metrics ─────────────────────────────
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    container_name: dbdops-pg-exporter
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${POSTGRES_USER:-portal_admin}:${POSTGRES_PASSWORD:-portal_pass123}@postgres:5432/portal?sslmode=disable"
+    ports:
+      - "9187:9187"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - dbdops-net
+
+  # ── Prometheus ────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: dbdops-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.enable-lifecycle"
+    depends_on:
+      - mysql-exporter
+      - postgres-exporter
+    networks:
+      - dbdops-net
+
+  # ── Grafana ───────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: dbdops-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: "http://localhost:3000"
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ../../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    networks:
+      - dbdops-net
+
+volumes:
+  mysql_data:
+  postgres_data:
+  pgadmin_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  dbdops-net:
+    driver: bridge
+    name: dbdops-network

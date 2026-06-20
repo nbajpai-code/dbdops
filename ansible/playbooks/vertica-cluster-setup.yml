@@ -1,0 +1,78 @@
+---
+# vertica-cluster-setup.yml — Vertica Cluster Initialization Playbook
+# Run ONCE after EC2 nodes are provisioned by Terraform.
+- name: Setup Vertica Cluster for DX NetOps Flow Analytics
+  hosts: vertica_nodes
+  become: true
+  vars:
+    vertica_db_name: netops_flow
+    vertica_ksafe: 1       # Prod: 2
+    vertica_data_dir: /vertica/data
+    vertica_catalog_dir: /vertica/catalog
+
+  tasks:
+    - name: Create vertica data directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: dbadmin
+        group: verticadba
+        mode: '0755'
+      loop:
+        - "{{ vertica_data_dir }}"
+        - "{{ vertica_catalog_dir }}"
+
+    - name: Set kernel parameters for Vertica
+      ansible.posix.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: true
+      loop:
+        - { name: vm.swappiness,          value: '0'       }
+        - { name: vm.dirty_background_ratio, value: '3'   }
+        - { name: vm.dirty_ratio,         value: '10'      }
+        - { name: net.core.somaxconn,     value: '1024'    }
+
+    - name: Install Vertica RPM (initiator only)
+      ansible.builtin.yum:
+        name: "/tmp/vertica_{{ vertica_version }}_x86_64.rpm"
+        state: present
+      when: inventory_hostname in groups['vertica_initiator']
+
+    - name: Run install_vertica on all nodes
+      ansible.builtin.command: >
+        /opt/vertica/sbin/install_vertica
+          --hosts {{ groups['vertica_nodes'] | join(',') }}
+          --dba-user dbadmin
+          --license CE
+          --accept-eula
+          --data-dir {{ vertica_data_dir }}
+      when: inventory_hostname in groups['vertica_initiator']
+      register: install_result
+      changed_when: install_result.rc == 0
+
+    - name: Create Vertica database
+      become_user: dbadmin
+      ansible.builtin.command: >
+        /opt/vertica/bin/admintools -t create_db
+          --database {{ vertica_db_name }}
+          --hosts {{ groups['vertica_nodes'] | join(',') }}
+          --catalog_path {{ vertica_catalog_dir }}
+          --data_path {{ vertica_data_dir }}
+          --ksafe {{ vertica_ksafe }}
+      when: inventory_hostname in groups['vertica_initiator']
+
+    - name: Verify cluster is healthy
+      become_user: dbadmin
+      ansible.builtin.command: >
+        /opt/vertica/bin/vsql -d {{ vertica_db_name }}
+          -c "SELECT node_name, node_state FROM nodes;"
+      when: inventory_hostname in groups['vertica_initiator']
+      register: cluster_status
+      changed_when: false
+
+    - name: Print cluster status
+      ansible.builtin.debug:
+        msg: "{{ cluster_status.stdout }}"
+      when: inventory_hostname in groups['vertica_initiator']

@@ -1,0 +1,73 @@
+---
+# roles/postgresql/tasks/main.yml — PostgreSQL 15 role tasks
+- name: Install PostgreSQL 15 repository
+  ansible.builtin.yum:
+    name: "https://download.postgresql.org/pub/repos/yum/reporpms/EL-{{ ansible_distribution_major_version }}-x86_64/pgdg-redhat-repo-latest.noarch.rpm"
+    state: present
+  when: ansible_os_family == "RedHat"
+
+- name: Install PostgreSQL 15
+  ansible.builtin.package:
+    name:
+      - postgresql15
+      - postgresql15-server
+      - python3-psycopg2
+    state: present
+
+- name: Initialize PostgreSQL data directory
+  ansible.builtin.command: /usr/pgsql-15/bin/postgresql-15-setup initdb
+  args:
+    creates: /var/lib/pgsql/15/data/PG_VERSION
+
+- name: Deploy postgresql.conf
+  ansible.builtin.template:
+    src: postgresql.conf.j2
+    dest: /var/lib/pgsql/15/data/postgresql.conf
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  notify: Restart PostgreSQL
+
+- name: Deploy pg_hba.conf
+  ansible.builtin.template:
+    src: pg_hba.conf.j2
+    dest: /var/lib/pgsql/15/data/pg_hba.conf
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  notify: Reload PostgreSQL
+
+- name: Start and enable PostgreSQL
+  ansible.builtin.service:
+    name: postgresql-15
+    state: started
+    enabled: true
+
+- name: Create portal database
+  become_user: postgres
+  community.postgresql.postgresql_db:
+    name: portal
+    encoding: UTF-8
+    lc_collate: en_US.UTF-8
+    lc_ctype: en_US.UTF-8
+    state: present
+
+- name: Create portal_admin user
+  become_user: postgres
+  community.postgresql.postgresql_user:
+    name: portal_admin
+    password: "{{ vault_postgres_admin_password }}"
+    db: portal
+    priv: ALL
+    state: present
+  no_log: true
+
+- name: Create read-only analytics user
+  become_user: postgres
+  community.postgresql.postgresql_user:
+    name: dbt_analytics
+    password: "{{ vault_postgres_dbt_password }}"
+    db: portal
+    priv: CONNECT
+    state: present
+  no_log: true
