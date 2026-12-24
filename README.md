@@ -2,6 +2,7 @@
 
 > **Comprehensive Database DevOps toolkit for Broadcom DX NetOps and enterprise network operations platforms.** Covers schema migrations, infrastructure provisioning, configuration management, data transformation, CI/CD, and observability.
 
+[![Static Validation](https://github.com/nbajpai-code/dbdops/actions/workflows/validate-static.yml/badge.svg)](https://github.com/nbajpai-code/dbdops/actions/workflows/validate-static.yml)
 [![Liquibase CI](https://github.com/nbajpai-code/dbdops/actions/workflows/liquibase-ci.yml/badge.svg)](https://github.com/nbajpai-code/dbdops/actions/workflows/liquibase-ci.yml)
 [![Flyway CI](https://github.com/nbajpai-code/dbdops/actions/workflows/flyway-ci.yml/badge.svg)](https://github.com/nbajpai-code/dbdops/actions/workflows/flyway-ci.yml)
 [![Terraform](https://github.com/nbajpai-code/dbdops/actions/workflows/terraform-db-provision.yml/badge.svg)](https://github.com/nbajpai-code/dbdops/actions/workflows/terraform-db-provision.yml)
