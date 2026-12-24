@@ -113,7 +113,7 @@ jobs:
           echo "dbt packages installed."
 
       - name: Upload dbt_packages as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dbt-packages
           path: dbt/dbt_packages
@@ -201,7 +201,7 @@ jobs:
           echo "dbt compile complete."
 
       - name: Upload compiled manifest.json
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dbt-manifest-compile
           path: dbt/target/manifest.json
@@ -378,7 +378,7 @@ jobs:
         continue-on-error: true
 
       - name: Upload dbt artifacts (run_results, manifest)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dbt-artifacts-pr-${{ github.run_id }}
           path: |
@@ -489,7 +489,7 @@ jobs:
           path: dbt-artifacts
 
       - name: Upload as production manifest baseline
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dbt-manifest-production
           path: dbt-artifacts/manifest.json
