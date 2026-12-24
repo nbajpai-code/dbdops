@@ -1,0 +1,40 @@
+name: Static Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell script syntax
+        run: |
+          set -e
+          for script in $(find . -name "*.sh" -not -path "./.git*"); do
+            bash -n "$script"
+            echo "OK SH: $script"
+          done
+
+      - name: Validate JSON configs and dashboards
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          errors = []
+          for p in sorted(pathlib.Path(".").rglob("*.json")):
+              if ".git" in p.parts:
+                  continue
+              try:
+                  json.loads(p.read_text(encoding="utf-8"))
+                  print(f"OK JSON: {p}")
+              except Exception as exc:
+                  errors.append(f"{p}: {exc}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          PY
