@@ -103,7 +103,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install MySQL client
         run: sudo apt-get install -y mysql-client netcat-openbsd python3
