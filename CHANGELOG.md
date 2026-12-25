@@ -3,6 +3,12 @@
 All notable changes to **dbdops** are documented in this file.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-25
+
+### Added
+- **SQL Composite Index & Redundant-Index Advisor (`scripts/index_advisor.py`, #16):** Applies the Equality-Sort-Range (ESR) rule to recommend `CREATE INDEX CONCURRENTLY` DDL and detects redundant left-prefix indexes with SHA-256 attestations.
+- **Database Backup & DR RPO/RTO Compliance Auditor (`scripts/dr_auditor.py`, #17):** Audits PITR WAL archiving, replication lag vs. RPO, restore drill duration vs. RTO, drill freshness, and cross-region backup posture.
+
 ## [1.1.0] - 2026-12-25
 
 ### Added
