@@ -38,3 +38,11 @@ jobs:
               print("\n".join(errors), file=sys.stderr)
               sys.exit(1)
           PY
+
+      - name: Run SQL migration linter, IaC security auditor & pytest suite
+        run: |
+          python3 -m pip install -q pytest ruff bandit
+          ruff check scripts tests --select E9,F63,F7,F82
+          bandit -r scripts -ll -q
+          PYTHONPATH=. pytest -v
+          bash scripts/verify_static.sh
