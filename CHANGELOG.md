@@ -3,6 +3,13 @@
 All notable changes to **dbdops** are documented in this file.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-25
+
+### Added
+- **Zero-Downtime SQL Migration Linter (`scripts/sql_lint.py`, #13):** Scans Flyway & Liquibase SQL migrations across MySQL, PostgreSQL, and Vertica for destructive DDL (`DROP TABLE`/`TRUNCATE`), missing `WHERE` clauses, non-idempotent `CREATE TABLE`, and `ALTER TABLE ... NOT NULL` without `DEFAULT`.
+- **Terraform & Ansible Database IaC Security Auditor (`scripts/iac_audit.py`, #14):** Audits `.tf` and Ansible `.yml`/`.yaml` configs for hardcoded credentials, `publicly_accessible = true`, disabled storage encryption, `0.0.0.0/0` CIDRs, and zero backup retention with a SHA-256 posture digest.
+- **Automated Pytest, Ruff & Bandit CI Gates (`.github/workflows/validate-static.yml`, `scripts/verify_static.sh`):** Wired SQL linter, IaC auditor, Ruff, Bandit SAST, and pytest suite directly into static validation and release checks.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added

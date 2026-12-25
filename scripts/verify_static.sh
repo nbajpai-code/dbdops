@@ -9,4 +9,11 @@ test -d terraform
 test -d ansible
 test -d flyway
 test -d liquibase
-echo "[dbdops] Static structure and shell syntax verified."
+
+echo "[dbdops] Running zero-downtime SQL migration linter..."
+python3 scripts/sql_lint.py flyway liquibase >/dev/null
+
+echo "[dbdops] Running Terraform/Ansible database IaC security auditor..."
+python3 scripts/iac_audit.py terraform ansible >/dev/null
+
+echo "[dbdops] All static verification gates passed."
